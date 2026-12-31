@@ -1,17 +1,237 @@
 namespace fm_pulse
 
-priv struct TuiState {
-    pub focus: u64 = 0, // 0=Secondmates, 1=Ships/Backlog, 2=Infra/Quota/Repos
+@derive(std.Eq, std.Show)
+pub struct TuiState {
+    pub focus: u64 = 0, // 0=Secondmates, 1=Ships & Backlog, 2=Quota & Infra
     pub selected_sm: u64 = 0,
     pub selected_task: u64 = 0,
     pub show_detail_full: bool = false,
     pub status_msg: str = "",
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum TuiAction {
+    None,
+    Redraw,
+    RefreshAll,
+    ToggleRepos,
+    Quit,
+}
+
+pub fn clip_ansi(s: str, max_cols: u64) -> str {
+    if max_cols == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    let w: u64 = 0
+    let had_ansi = false
+
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 27u8 && i + 1 < s.len() && s.byte(i + 1) == 91u8 {
+            had_ansi = true
+            let start = i
+            i += 2
+            while i < s.len() {
+                let cb = s.byte(i)
+                i += 1
+                if cb >= 64u8 && cb <= 126u8 {
+                    break
+                }
+            }
+            out.push_str(s[start..i])
+            continue
+        }
+        let d = std.text.decode_char(s, i)
+        let cw = std.text.char_width(std.text.scalar_char(i, d.len, d.c, true))
+        let step_w = if cw == 0 { 1 } else { cw }
+        if w + step_w > max_cols {
+            break
+        }
+        out.push_str(s[i..i + d.len])
+        w += step_w
+        i += d.len
+    }
+    if had_ansi {
+        out.push_str("\x1b[0m")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn unicode_bar(pct: i64, width: u64, color: bool, invert_warn: bool) -> str {
+    let clamped: u64 = if pct <= 0 {
+        0
+    } else if pct >= 100 {
+        100
+    } else {
+        pct.to_u64()
+    }
+    let filled = (clamped * width) / 100
+    let fill_s = ""
+    let empty_s = ""
+    for i in 0..width {
+        if i < filled {
+            fill_s.push("█")
+        } else {
+            empty_s.push("░")
+        }
+    }
+    if !color {
+        return "${fill_s}${empty_s}"
+    }
+    let code = if invert_warn {
+        if clamped >= 85 { "31" } else if clamped >= 70 { "33" } else { "32" }
+    } else {
+        if pct < 15 { "31" } else if pct < 40 { "33" } else { "32" }
+    }
+    "\x1b[${code}m${fill_s}\x1b[90m${empty_s}\x1b[0m"
+}
+
+pub fn wrap_text(s: str, max_cols: u64) -> Vec<str> {
+    let clean = clean_term(s)
+    if max_cols < 8 {
+        return [trunc_text(clean, if max_cols == 0 { 1 } else { max_cols })]
+    }
+    if clean.is_empty() {
+        return [""]
+    }
+    let out: Vec<str> = []
+    let cur = ""
+    let cur_w: u64 = 0
+    let words = std.text.split_whitespace(clean)
+    if words.is_empty() {
+        return [""]
+    }
+    for w in words {
+        let ww = std.text.str_width(w)
+        if cur_w == 0 {
+            if ww <= max_cols {
+                cur = w.clone()
+                cur_w = ww
+            } else {
+                // Hard-split oversized token (e.g. long URL or path)
+                let idx: u64 = 0
+                while idx < w.len() {
+                    let chunk_start = idx
+                    let cw_acc: u64 = 0
+                    while idx < w.len() {
+                        let d = std.text.decode_char(w, idx)
+                        let cw = std.text.char_width(std.text.scalar_char(idx, d.len, d.c, true))
+                        let step = if cw == 0 { 1 } else { cw }
+                        if cw_acc + step > max_cols && cw_acc > 0 {
+                            break
+                        }
+                        cw_acc += step
+                        idx += d.len
+                    }
+                    let piece = w[chunk_start..idx].clone()
+                    if idx < w.len() {
+                        out.push(move piece)
+                    } else {
+                        cur = move piece
+                        cur_w = cw_acc
+                    }
+                }
+            }
+        } else if cur_w + 1 + ww <= max_cols {
+            cur.push(" ")
+            cur.push(w)
+            cur_w = cur_w + 1 + ww
+        } else {
+            out.push(cur.clone())
+            if ww <= max_cols {
+                cur = w.clone()
+                cur_w = ww
+            } else {
+                cur = ""
+                cur_w = 0
+                let idx: u64 = 0
+                while idx < w.len() {
+                    let chunk_start = idx
+                    let cw_acc: u64 = 0
+                    while idx < w.len() {
+                        let d = std.text.decode_char(w, idx)
+                        let cw = std.text.char_width(std.text.scalar_char(idx, d.len, d.c, true))
+                        let step = if cw == 0 { 1 } else { cw }
+                        if cw_acc + step > max_cols && cw_acc > 0 {
+                            break
+                        }
+                        cw_acc += step
+                        idx += d.len
+                    }
+                    let piece = w[chunk_start..idx].clone()
+                    if idx < w.len() {
+                        out.push(move piece)
+                    } else {
+                        cur = move piece
+                        cur_w = cw_acc
+                    }
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(move cur)
+    }
+    out
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn dim(color: bool, text: str) -> str {
+    if !color { text.clone() } else { "\x1b[90m${text}\x1b[0m" }
+}
+
+priv fn bold(color: bool, text: str) -> str {
+    if !color { text.clone() } else { "\x1b[1;97m${text}\x1b[0m" }
+}
+
+priv fn box_top(title: str, right: str, cols: u64, color: bool) -> str {
+    let inner = if cols > 4 { cols - 2 } else { 2 }
+    let t_part = if title.is_empty() { "" } else { " ${title} " }
+    let r_part = if right.is_empty() { "" } else { " ${right} " }
+    let tw = std.text.str_width(t_part)
+    let rw = std.text.str_width(r_part)
+    let left_dash: u64 = 1
+    let right_dash: u64 = 1
+    let mid_dash = if inner > left_dash + tw + rw + right_dash {
+        inner - left_dash - tw - rw - right_dash
+    } else {
+        1
+    }
+    let line = "${dim(color, "╭─")}${bold(color, t_part)}${dim(color, repeat_str("─", mid_dash))}${dim(color, r_part)}${dim(color, "─╮")}"
+    clip_ansi(line, cols)
+}
+
+priv fn box_sep(title: str, right: str, cols: u64, color: bool) -> str {
+    let inner = if cols > 4 { cols - 2 } else { 2 }
+    let t_part = if title.is_empty() { "" } else { " ${title} " }
+    let r_part = if right.is_empty() { "" } else { " ${right} " }
+    let tw = std.text.str_width(t_part)
+    let rw = std.text.str_width(r_part)
+    let mid_dash = if inner > 2 + tw + rw {
+        inner - 2 - tw - rw
+    } else {
+        1
+    }
+    let line = "${dim(color, "├─")}${bold(color, t_part)}${dim(color, repeat_str("─", mid_dash))}${dim(color, r_part)}${dim(color, "─┤")}"
+    clip_ansi(line, cols)
+}
+
+priv fn box_bottom(cols: u64, color: bool) -> str {
+    let inner = if cols > 2 { cols - 2 } else { 2 }
+    clip_ansi(dim(color, "╰${repeat_str("─", inner)}╯"), cols)
+}
+
 priv fn push_line(mut buf: std.bytes.Bytes, line: str, max_cols: u64) {
-    // Emit line and clear to EOL (zero flicker)
-    let _ = max_cols
-    buf.push_str(line)
+    buf.push_str(clip_ansi(line, max_cols))
     buf.push_str("\x1b[K\r\n")
 }
 
@@ -25,85 +245,215 @@ priv fn clamp_sel(sel: u64, len: u64) -> u64 {
     }
 }
 
-priv fn render_tui_frame(snap: Snapshot, st: TuiState, cols: u64, rows: u64, color: bool) -> std.bytes.Bytes {
+priv fn render_tab(num: str, label: str, active: bool, color: bool) -> str {
+    if active {
+        if color {
+            "\x1b[1;4;97m${num} ${label}\x1b[0m"
+        } else {
+            "[${num} ${label}]"
+        }
+    } else {
+        if color {
+            "\x1b[90m${num} ${label}\x1b[0m"
+        } else {
+            " ${num} ${label} "
+        }
+    }
+}
+
+pub fn apply_tui_key(mut st: TuiState, snap: Snapshot, key_bytes: [u8]) -> TuiAction {
+    let action = TuiAction.None
+    let idx: u64 = 0
+    while idx < key_bytes.len() {
+        let b = key_bytes[idx]
+        if b == 3u8 || b == 113u8 || b == 81u8 {
+            return .Quit
+        } else if b == 49u8 {
+            // '1' -> Secondmates
+            st.focus = 0
+            action = .Redraw
+        } else if b == 50u8 {
+            // '2' -> Ships & Backlog
+            st.focus = 1
+            action = .Redraw
+        } else if b == 51u8 {
+            // '3' -> Quota & Infra
+            st.focus = 2
+            action = .Redraw
+        } else if b == 9u8 {
+            // Tab
+            st.focus = (st.focus + 1) % 3
+            action = .Redraw
+        } else if b == 106u8 {
+            // j (down)
+            if st.focus == 0 && !snap.secondmates.is_empty() && st.selected_sm + 1 < snap.secondmates.len() {
+                st.selected_sm += 1
+            } else if st.focus == 1 && !snap.tasks.is_empty() && st.selected_task + 1 < snap.tasks.len() {
+                st.selected_task += 1
+            }
+            action = .Redraw
+        } else if b == 107u8 {
+            // k (up)
+            if st.focus == 0 && st.selected_sm > 0 {
+                st.selected_sm -= 1
+            } else if st.focus == 1 && st.selected_task > 0 {
+                st.selected_task -= 1
+            }
+            action = .Redraw
+        } else if b == 13u8 || b == 10u8 {
+            // Enter
+            st.show_detail_full = !st.show_detail_full
+            action = .Redraw
+        } else if b == 114u8 || b == 82u8 {
+            // r/R
+            return .RefreshAll
+        } else if b == 112u8 {
+            // p
+            return .ToggleRepos
+        } else if b == 27u8 && idx + 2 < key_bytes.len() && key_bytes[idx + 1] == 91u8 {
+            let code = key_bytes[idx + 2]
+            if code == 65u8 {
+                if st.focus == 0 && st.selected_sm > 0 {
+                    st.selected_sm -= 1
+                } else if st.focus == 1 && st.selected_task > 0 {
+                    st.selected_task -= 1
+                }
+                action = .Redraw
+            } else if code == 66u8 {
+                if st.focus == 0 && !snap.secondmates.is_empty() && st.selected_sm + 1 < snap.secondmates.len() {
+                    st.selected_sm += 1
+                } else if st.focus == 1 && !snap.tasks.is_empty() && st.selected_task + 1 < snap.tasks.len() {
+                    st.selected_task += 1
+                }
+                action = .Redraw
+            } else if code == 90u8 {
+                st.focus = if st.focus == 0 { 2 } else { st.focus - 1 }
+                action = .Redraw
+            }
+            idx += 2
+        }
+        idx += 1
+    }
+    action
+}
+
+pub fn render_tui_frame(snap: Snapshot, st: TuiState, cols: u64, rows: u64, color: bool) -> std.bytes.Bytes {
     let buf = std.bytes.Bytes.with_capacity(8192)
     buf.push_str("\x1b[H")
-    let max_c = if cols < 60 { 60 } else { cols }
+    let max_c = if cols < 50 { 50 } else { cols }
     let max_r = if rows < 18 { 18 } else { rows }
     let used_rows: u64 = 0
 
-    // Row 1: Top Telemetry Header
     let s = snap.summary
-    let hdr = if color {
-        "\x1b[1;44;37m FM-PULSE v${snap.version} \x1b[0m \x1b[1;32mW:${s.working}\x1b[0m \x1b[36mI/D:${s.idle_done}\x1b[0m \x1b[33mP:${s.paused}\x1b[0m \x1b[1;31mBAD:${s.blocked_dead_orphan}\x1b[0m \x1b[1;31mDEC:${s.open_decisions}\x1b[0m \x1b[35mPR:${s.open_pr_watch}\x1b[0m RAM:${s.ram_used_mb}/${s.ram_total_mb}M(${s.ram_pct}%) \x1b[90m${snap.refreshed_at_iso}\x1b[0m"
-    } else {
-        "FM-PULSE v${snap.version} | W:${s.working} I/D:${s.idle_done} P:${s.paused} BAD:${s.blocked_dead_orphan} DEC:${s.open_decisions} PR:${s.open_pr_watch} RAM:${s.ram_used_mb}/${s.ram_total_mb}M(${s.ram_pct}%) ${snap.refreshed_at_iso}"
-    }
-    push_line(mut buf, hdr, max_c)
+    let ram_bar_w: u64 = if max_c >= 100 { 10 } else { 6 }
+    let ram_bar = unicode_bar(s.ram_pct.to_i64(), ram_bar_w, color, true)
+
+    // Row 1: Clean top border with title + timestamp
+    push_line(mut buf, box_top("fm-pulse v${snap.version}", snap.refreshed_at_iso, max_c, color), max_c)
     used_rows += 1
 
-    // Row 2: Tab bar + shortcuts
-    let t0 = if st.focus == 0 { "[1:Secondmates]" } else { " 1:Secondmates " }
-    let t1 = if st.focus == 1 { "[2:Ships & Backlog]" } else { " 2:Ships & Backlog " }
-    let t2 = if st.focus == 2 { "[3:Quota & Infra]" } else { " 3:Quota & Infra " }
-    let repo_flag = if snap.repos_enabled { "repos:ON" } else { "repos:off" }
-    let bar = if color {
-        "\x1b[1;36m${t0}\x1b[0m \x1b[1;36m${t1}\x1b[0m \x1b[1;36m${t2}\x1b[0m  \x1b[90m(j/k:select Tab:panel Enter:tail r:refresh p:${repo_flag} q:quit)\x1b[0m"
+    // Row 2: Calm telemetry strip with RAM progress bar
+    let w_txt = if color { "\x1b[1;32m${s.working}\x1b[0m working" } else { "${s.working} working" }
+    let i_txt = "${s.idle_done} idle"
+    let p_txt = if color && s.paused > 0 { "\x1b[33m${s.paused}\x1b[0m paused" } else { "${s.paused} paused" }
+    let b_txt = if color && s.blocked_dead_orphan > 0 { "\x1b[1;31m${s.blocked_dead_orphan}\x1b[0m bad" } else { "${s.blocked_dead_orphan} bad" }
+    let d_txt = if color && s.open_decisions > 0 { "\x1b[1;33m${s.open_decisions}\x1b[0m dec" } else { "${s.open_decisions} dec" }
+    let pr_txt = "${s.open_pr_watch} pr"
+    let ram_txt = "RAM ${ram_bar} ${s.ram_pct}%"
+    let kpi_line = if max_c >= 100 {
+        "  ${w_txt}  ·  ${i_txt}  ·  ${p_txt}  ·  ${b_txt}  ·  ${d_txt}  ·  ${pr_txt}  ·  ${ram_txt} (${s.ram_used_mb}/${s.ram_total_mb}M)"
     } else {
-        "${t0} ${t1} ${t2}  (j/k:select Tab:panel Enter:tail r:refresh p:${repo_flag} q:quit)"
+        "  ${w_txt} · ${i_txt} · ${b_txt} · ${d_txt} · ${ram_txt}"
     }
-    push_line(mut buf, bar, max_c)
+    push_line(mut buf, kpi_line, max_c)
     used_rows += 1
 
-    // Alerts Banner (up to 3 rows)
+    // Row 3: Distinct active vs inactive tabs
+    let t0 = render_tab("1", "Secondmates", st.focus == 0, color)
+    let t1 = render_tab("2", "Ships & Backlog", st.focus == 1, color)
+    let t2 = render_tab("3", "Quota & Infra", st.focus == 2, color)
+    let repo_flag = if snap.repos_enabled { "repos:on" } else { "repos:off" }
+    let tab_line = if max_c >= 124 {
+        "  ${t0}   ${t1}   ${t2}     ${dim(color, "1-3/Tab:view  j/k:nav  Enter:tail  r:refresh  p:${repo_flag}  q:quit")}"
+    } else if max_c >= 100 {
+        "  ${t0}   ${t1}   ${t2}    ${dim(color, "1-3/Tab j/k Enter r p:${repo_flag} q:quit")}"
+    } else {
+        "  ${t0}  ${t1}  ${t2}   ${dim(color, "1-3 Tab j/k Enter r p q")}"
+    }
+    push_line(mut buf, tab_line, max_c)
+    used_rows += 1
+
+    // Alerts Banner (up to 2 rows, calm & clean)
     if !snap.alerts.is_empty() {
         let shown: u64 = 0
         for al in snap.alerts {
-            if shown >= 3 || used_rows + 6 >= max_r {
+            if shown >= 2 || used_rows + 8 >= max_r {
                 break
             }
             let key_tag = if !al.key.is_empty() { " [${al.key}]" } else { "" }
-            let msg = trunc_text("[ALERT/${al.kind}] ${al.source}${key_tag}: ${al.message}", max_c - 2)
-            let line = if color { "\x1b[1;31m! ${msg}\x1b[0m" } else { "! ${msg}" }
-            push_line(mut buf, line, max_c)
+            let sev_col = if al.severity == "critical" { "1;31" } else { "33" }
+            let prefix = if color { "\x1b[${sev_col}m  ! [${al.kind}]\x1b[0m" } else { "  ! [${al.kind}]" }
+            let msg = trunc_text("${al.source}${key_tag}: ${al.message}", if max_c > 20 { max_c - 18 } else { 30 })
+            push_line(mut buf, "${prefix} ${msg}", max_c)
             used_rows += 1
             shown += 1
         }
     }
 
-    // Reserve bottom rows for Detail / Status Tail pane
-    let detail_rows: u64 = if st.show_detail_full {
-        if max_r > 14 { max_r - used_rows - 4 } else { 8 }
+    // Divider above main content
+    let section_name = if st.focus == 0 {
+        "Secondmates (${snap.secondmates.len()})"
+    } else if st.focus == 1 {
+        "Ships, Scouts & Open PRs (${snap.tasks.len()})"
     } else {
-        7
+        "Quota & Local Infrastructure"
     }
-    let main_budget = if max_r > used_rows + detail_rows + 2 {
-        max_r - used_rows - detail_rows - 2
+    push_line(mut buf, box_sep(section_name, "", max_c, color), max_c)
+    used_rows += 1
+
+    // Reserve bottom rows for Detail / Status Tail pane (+2 for divider & bottom border, +1 footer)
+    let detail_rows: u64 = if st.show_detail_full {
+        if max_r > 16 { max_r - used_rows - 6 } else { 8 }
+    } else {
+        if max_r >= 26 { 7 } else { 5 }
+    }
+    let main_budget = if max_r > used_rows + detail_rows + 3 {
+        max_r - used_rows - detail_rows - 3
     } else {
         4
     }
 
     let emitted_main: u64 = 0
     if st.focus == 0 {
-        let head = if color {
-            "\x1b[1;37m  ID             STATUS     MODEL                     WINDOW       CHILDREN      INBOX AGE   LATEST\x1b[0m"
+        if max_c >= 100 {
+            push_line(mut buf, dim(color, "    ID             STATUS     MODEL                    WINDOW       CHILDREN     INB  AGE   LATEST"), max_c)
+        } else if max_c >= 80 {
+            push_line(mut buf, dim(color, "    ID             STATUS     CHLD INB AGE   LATEST"), max_c)
         } else {
-            "  ID             STATUS     MODEL                     WINDOW       CHILDREN      INBOX AGE   LATEST"
+            push_line(mut buf, dim(color, "    ID           STATUS     AGE   LATEST"), max_c)
         }
-        push_line(mut buf, head, max_c)
         emitted_main += 1
 
         let sel = clamp_sel(st.selected_sm, snap.secondmates.len())
         if snap.secondmates.is_empty() {
-            push_line(mut buf, "  (no secondmates discovered)", max_c)
+            push_line(mut buf, dim(color, "    (no secondmates discovered)"), max_c)
             emitted_main += 1
         } else {
             let i: u64 = 0
             while i < snap.secondmates.len() && emitted_main < main_budget {
                 let sm = snap.secondmates[i]
-                let marker = if i == sel { ">" } else { " " }
+                let is_sel = i == sel
+                let ptr = if is_sel {
+                    if color { "\x1b[1;36m▸\x1b[0m" } else { ">" }
+                } else {
+                    " "
+                }
+                let id_w: u64 = if max_c >= 80 { 14 } else { 12 }
+                let id_cell = if is_sel { bold(color, pad_right(sm.id, id_w)) } else { pad_right(sm.id, id_w) }
                 let hm = if !sm.harness.is_empty() && !sm.model.is_empty() {
                     "${sm.harness}/${sm.model}"
+                } else if !sm.harness.is_empty() {
+                    sm.harness.clone()
                 } else {
                     "-"
                 }
@@ -112,125 +462,174 @@ priv fn render_tui_frame(snap: Snapshot, st: TuiState, cols: u64, rows: u64, col
                 } else {
                     "0"
                 }
-                let row = "${marker} ${pad_right(sm.id, 14)} ${status_badge(sm.status, color)} ${pad_right(hm, 24)} ${pad_right(if sm.window.is_empty() { "-" } else { sm.window }, 12)} ${pad_right(ch, 13)} ${pad_right("${sm.unread_inbox}", 5)} ${pad_right(sm.latest_status_age, 5)} ${trunc_text(sm.latest_status_line, if max_c > 96 { max_c - 94 } else { 20 })}"
-                let styled = if i == sel && color { "\x1b[7m${row}\x1b[0m" } else { row }
-                push_line(mut buf, styled, max_c)
+                let row = if max_c >= 100 {
+                    let latest_w = if max_c > 94 { max_c - 92 } else { 16 }
+                    "  ${ptr} ${id_cell} ${status_badge(sm.status, color)} ${pad_right(hm, 24)} ${dim(color, pad_right(if sm.window.is_empty() { "-" } else { sm.window }, 12))} ${pad_right(ch, 12)} ${pad_right("${sm.unread_inbox}", 4)} ${dim(color, pad_right(sm.latest_status_age, 5))} ${trunc_text(sm.latest_status_line, latest_w)}"
+                } else if max_c >= 80 {
+                    let latest_w = if max_c > 48 { max_c - 46 } else { 16 }
+                    "  ${ptr} ${id_cell} ${status_badge(sm.status, color)} ${pad_right("${sm.active_child_count}", 4)} ${pad_right("${sm.unread_inbox}", 3)} ${dim(color, pad_right(sm.latest_status_age, 5))} ${trunc_text(sm.latest_status_line, latest_w)}"
+                } else {
+                    let latest_w = if max_c > 36 { max_c - 35 } else { 12 }
+                    "  ${ptr} ${id_cell} ${status_badge(sm.status, color)} ${dim(color, pad_right(sm.latest_status_age, 5))} ${trunc_text(sm.latest_status_line, latest_w)}"
+                }
+                push_line(mut buf, row, max_c)
                 emitted_main += 1
                 i += 1
             }
         }
-        // Compact infra strip if room left
+
+        // Compact infra glance at bottom of Secondmates panel when room allows
         if emitted_main + 2 < main_budget {
             push_line(mut buf, "", max_c)
             emitted_main += 1
             let gpu_s = if snap.gpu.status == "ok" {
-                "${snap.gpu.name} ${snap.gpu.temp_c_str}C VRAM ${snap.gpu.mem_used_mb}/${snap.gpu.mem_total_mb}M"
+                "GPU ${snap.gpu.temp_c_str}C VRAM ${unicode_bar(snap.gpu.mem_pct.to_i64(), 6, color, true)} ${snap.gpu.mem_pct}%"
             } else {
-                "GPU:n/a"
+                "GPU n/a"
             }
             let d_s = if snap.docker.status == "ok" {
-                "Docker:${snap.docker.containers.len()} up"
+                "Docker ${snap.docker.containers.len()} up"
             } else {
-                "Docker:n/a"
+                "Docker n/a"
             }
             let q_s = if !snap.quotas.is_empty() {
                 let first = snap.quotas[0]
-                "Quota:${first.provider}/${first.scope} ${first.effective_percent_remaining}%"
+                "Quota ${first.provider}/${first.scope} ${unicode_bar(first.effective_percent_remaining, 6, color, false)} ${first.effective_percent_remaining}%"
             } else {
-                "Quota:${snap.quota_status}"
+                "Quota ${snap.quota_status}"
             }
-            let strip = trunc_text("  INFRA: ${d_s} | LLM=${snap.llm.health_status} | ${gpu_s} | ${q_s}", max_c - 1)
-            push_line(mut buf, strip, max_c)
+            push_line(mut buf, "  ${dim(color, "INFRA")}  ${d_s}  ·  LLM ${snap.llm.health_status}  ·  ${gpu_s}  ·  ${q_s}", max_c)
             emitted_main += 1
         }
     } else if st.focus == 1 {
-        let head = if color {
-            "\x1b[1;37m  ID                       OWNER       PROJECT         KIND   STATUS     AGE   PR / LATEST\x1b[0m"
+        if max_c >= 100 {
+            push_line(mut buf, dim(color, "    ID                       OWNER       PROJECT         KIND   STATUS     AGE   PR / LATEST"), max_c)
+        } else if max_c >= 80 {
+            push_line(mut buf, dim(color, "    ID                   OWNER      STATUS     AGE   PR / LATEST"), max_c)
         } else {
-            "  ID                       OWNER       PROJECT         KIND   STATUS     AGE   PR / LATEST"
+            push_line(mut buf, dim(color, "    ID               STATUS     AGE   PR / LATEST"), max_c)
         }
-        push_line(mut buf, head, max_c)
         emitted_main += 1
+
         let sel = clamp_sel(st.selected_task, snap.tasks.len())
         if snap.tasks.is_empty() {
-            push_line(mut buf, "  (no active ships or scouts)", max_c)
+            push_line(mut buf, dim(color, "    (no active ships or scouts)"), max_c)
             emitted_main += 1
         } else {
             let i: u64 = 0
             while i < snap.tasks.len() && emitted_main < main_budget {
                 let t = snap.tasks[i]
-                let marker = if i == sel { ">" } else { " " }
-                let info = if !t.pr_url.is_empty() { t.pr_url } else { t.latest_status_line }
-                let row = "${marker} ${pad_right(t.id, 24)} ${pad_right(t.owner_home, 11)} ${pad_right(if t.project.is_empty() { "-" } else { t.project }, 15)} ${pad_right(t.kind, 6)} ${status_badge(t.status, color)} ${pad_right(t.latest_status_age, 5)} ${trunc_text(info, if max_c > 82 { max_c - 80 } else { 20 })}"
-                let styled = if i == sel && color { "\x1b[7m${row}\x1b[0m" } else { row }
-                push_line(mut buf, styled, max_c)
+                let is_sel = i == sel
+                let ptr = if is_sel {
+                    if color { "\x1b[1;36m▸\x1b[0m" } else { ">" }
+                } else {
+                    " "
+                }
+                let info = if !t.pr_url.is_empty() { t.pr_url.clone() } else { t.latest_status_line.clone() }
+                let row = if max_c >= 100 {
+                    let id_cell = if is_sel { bold(color, pad_right(t.id, 24)) } else { pad_right(t.id, 24) }
+                    let info_w = if max_c > 84 { max_c - 82 } else { 16 }
+                    "  ${ptr} ${id_cell} ${pad_right(t.owner_home, 11)} ${pad_right(if t.project.is_empty() { "-" } else { t.project }, 15)} ${dim(color, pad_right(t.kind, 6))} ${status_badge(t.status, color)} ${dim(color, pad_right(t.latest_status_age, 5))} ${trunc_text(info, info_w)}"
+                } else if max_c >= 80 {
+                    let id_cell = if is_sel { bold(color, pad_right(t.id, 20)) } else { pad_right(t.id, 20) }
+                    let info_w = if max_c > 56 { max_c - 54 } else { 16 }
+                    "  ${ptr} ${id_cell} ${pad_right(t.owner_home, 10)} ${status_badge(t.status, color)} ${dim(color, pad_right(t.latest_status_age, 5))} ${trunc_text(info, info_w)}"
+                } else {
+                    let id_cell = if is_sel { bold(color, pad_right(t.id, 16)) } else { pad_right(t.id, 16) }
+                    let info_w = if max_c > 40 { max_c - 39 } else { 12 }
+                    "  ${ptr} ${id_cell} ${status_badge(t.status, color)} ${dim(color, pad_right(t.latest_status_age, 5))} ${trunc_text(info, info_w)}"
+                }
+                push_line(mut buf, row, max_c)
                 emitted_main += 1
                 i += 1
             }
         }
+
         if emitted_main + 1 < main_budget && (!snap.backlog_in_flight.is_empty() || !snap.backlog_queued.is_empty()) {
-            push_line(mut buf, "  -- Backlog (in-flight=${snap.backlog_in_flight.len()}, queued=${snap.backlog_queued.len()}) --", max_c)
+            push_line(mut buf, dim(color, "  ── Backlog (in-flight: ${snap.backlog_in_flight.len()}, queued: ${snap.backlog_queued.len()}) ──"), max_c)
             emitted_main += 1
             for b in snap.backlog_in_flight {
                 if emitted_main >= main_budget { break }
-                push_line(mut buf, trunc_text("  [IF/${b.owner_home}] ${b.id} (${b.repo}): ${b.summary}", max_c - 1), max_c)
+                push_line(mut buf, "  [IF/${b.owner_home}] ${b.id} (${b.repo}): ${b.summary}", max_c)
                 emitted_main += 1
             }
             for b in snap.backlog_queued {
                 if emitted_main >= main_budget { break }
                 let h = if b.hold { " [HOLD]" } else { "" }
-                push_line(mut buf, trunc_text("  [Q/${b.owner_home}] ${b.id}${h}: ${b.summary}", max_c - 1), max_c)
+                push_line(mut buf, "  [Q/${b.owner_home}] ${b.id}${h}: ${b.summary}", max_c)
                 emitted_main += 1
             }
         }
     } else {
-        // Focus 2: Quota + Docker + LLM + GPU + optional Repos
-        push_line(mut buf, "  -- AI Quota Pools (${snap.quota_status}) --", max_c)
+        // Focus 2: Quota Pools + GPU + LLM + Docker + optional Repos with Unicode bars
+        push_line(mut buf, dim(color, "  AI Quota Pools (${snap.quota_status})"), max_c)
         emitted_main += 1
-        for q in snap.quotas {
-            if emitted_main >= main_budget { break }
-            let u = format_runway_seconds(q.usable_runway_seconds)
-            push_line(mut buf, trunc_text("  ${pad_right("${q.provider}/${q.scope}", 18)} ${pad_right("${q.effective_percent_remaining}%", 5)} prio=${pad_right(q.spend_priority, 8)} ${pad_right(q.runway, 20)} usable=${u} reset=${q.resets_at}", max_c - 1), max_c)
+        if snap.quotas.is_empty() {
+            push_line(mut buf, dim(color, "    (no quota pools reported)"), max_c)
+            emitted_main += 1
+        } else {
+            let bw: u64 = if max_c >= 90 { 12 } else { 8 }
+            for q in snap.quotas {
+                if emitted_main >= main_budget { break }
+                let u = format_runway_seconds(q.usable_runway_seconds)
+                let bar = unicode_bar(q.effective_percent_remaining, bw, color, false)
+                let q_line = if max_c >= 95 {
+                    "    ${pad_right("${q.provider}/${q.scope}", 18)} ${bar} ${pad_right("${q.effective_percent_remaining}%", 4)}  ${dim(color, pad_right(q.runway, 20))}  usable ${pad_right(u, 6)}  ${dim(color, q.resets_at)}"
+                } else {
+                    "    ${pad_right("${q.provider}/${q.scope}", 16)} ${bar} ${pad_right("${q.effective_percent_remaining}%", 4)}  usable ${u}"
+                }
+                push_line(mut buf, q_line, max_c)
+                emitted_main += 1
+            }
+        }
+
+        if emitted_main < main_budget {
+            push_line(mut buf, dim(color, "  Hardware & Local Services"), max_c)
             emitted_main += 1
         }
         if emitted_main < main_budget {
-            push_line(mut buf, "  -- Local Services & Hardware --", max_c)
+            let ram_full = "    RAM     ${unicode_bar(s.ram_pct.to_i64(), 12, color, true)} ${pad_right("${s.ram_pct}%", 4)}  ${s.ram_used_mb}/${s.ram_total_mb} MB"
+            push_line(mut buf, ram_full, max_c)
             emitted_main += 1
         }
         if emitted_main < main_budget {
             let gpu_l = if snap.gpu.status == "ok" {
-                "  GPU: ${snap.gpu.name} | ${snap.gpu.temp_c_str} C | VRAM ${snap.gpu.mem_used_mb}/${snap.gpu.mem_total_mb} MB (${snap.gpu.mem_pct}%)"
+                let tc = if color && snap.gpu.temp_c >= 80 { "\x1b[1;31m${snap.gpu.temp_c_str}C\x1b[0m" } else { "${snap.gpu.temp_c_str}C" }
+                "    GPU     ${unicode_bar(snap.gpu.mem_pct.to_i64(), 12, color, true)} ${pad_right("${snap.gpu.mem_pct}%", 4)}  ${tc} · ${snap.gpu.mem_used_mb}/${snap.gpu.mem_total_mb} MB · ${snap.gpu.name}"
             } else {
-                "  GPU: unavailable"
+                "    GPU     unavailable"
             }
-            push_line(mut buf, trunc_text(gpu_l, max_c - 1), max_c)
+            push_line(mut buf, gpu_l, max_c)
             emitted_main += 1
         }
         if emitted_main < main_budget {
-            let pid_s = if !snap.llm.pid_file_exists { "no pidfile" } else if snap.llm.pid_alive { "pid=${snap.llm.pid} alive" } else { "pid=${snap.llm.pid} dead" }
-            let tg = if snap.llm.temp_guard_last_line.is_empty() { "" } else { " | temp-log: ${snap.llm.temp_guard_last_line}" }
-            push_line(mut buf, trunc_text("  LLM: ${pid_s} | ${snap.llm.health_url}=${snap.llm.health_status} (${snap.llm.health_latency_ms}ms)${tg}", max_c - 1), max_c)
+            let pid_s = if !snap.llm.pid_file_exists { "no pidfile" } else if snap.llm.pid_alive { "pid ${snap.llm.pid} alive" } else { "pid ${snap.llm.pid} dead" }
+            let tg = if snap.llm.temp_guard_last_line.is_empty() { "" } else { " · ${snap.llm.temp_guard_last_line}" }
+            push_line(mut buf, "    LLM     ${snap.llm.health_status} (${snap.llm.health_latency_ms}ms) · ${pid_s} · ${snap.llm.health_url}${tg}", max_c)
             emitted_main += 1
         }
         if emitted_main < main_budget {
             if snap.docker.status != "ok" {
-                push_line(mut buf, "  Docker: unavailable", max_c)
+                push_line(mut buf, dim(color, "    Docker  unavailable"), max_c)
+                emitted_main += 1
+            } else if snap.docker.containers.is_empty() {
+                push_line(mut buf, dim(color, "    Docker  0 running containers"), max_c)
                 emitted_main += 1
             } else {
                 for c in snap.docker.containers {
                     if emitted_main >= main_budget { break }
-                    push_line(mut buf, trunc_text("  Docker: ${c.name} | ${c.status} | ${c.ports}", max_c - 1), max_c)
+                    push_line(mut buf, "    Docker  ${pad_right(c.name, 20)} ${c.status} ${dim(color, c.ports)}", max_c)
                     emitted_main += 1
                 }
             }
         }
         if snap.repos_enabled && emitted_main < main_budget {
-            push_line(mut buf, "  -- Repos (${snap.repos.len()}) --", max_c)
+            push_line(mut buf, dim(color, "  Repos (${snap.repos.len()})"), max_c)
             emitted_main += 1
             for r in snap.repos {
                 if emitted_main >= main_budget { break }
-                let ds = if r.status == "dirty" { "dirty(${r.dirty_files})" } else { r.status }
-                push_line(mut buf, trunc_text("  ${pad_right(r.name, 22)} ${pad_right(r.branch, 16)} ${ds}", max_c - 1), max_c)
+                let ds = if r.status == "dirty" { "dirty(${r.dirty_files})" } else { r.status.clone() }
+                push_line(mut buf, "    ${pad_right(r.name, 22)} ${dim(color, pad_right(r.branch, 16))} ${ds}", max_c)
                 emitted_main += 1
             }
         }
@@ -242,44 +641,60 @@ priv fn render_tui_frame(snap: Snapshot, st: TuiState, cols: u64, rows: u64, col
         emitted_main += 1
     }
 
-    // Bottom Detail / Status Tail Pane
-    let divider = if color { "\x1b[90m---- DETAIL / STATUS TAIL ----\x1b[0m" } else { "---- DETAIL / STATUS TAIL ----" }
-    push_line(mut buf, divider, max_c)
+    // Bottom Detail / Status Tail Pane with clean word wrapping
+    let detail_hint = if st.show_detail_full { "expanded (Enter)" } else { "Enter to expand" }
+    push_line(mut buf, box_sep("Detail / Status Tail", detail_hint, max_c, color), max_c)
 
-    let detail_lines: Vec<str> = []
+    let raw_detail: Vec<str> = []
     if st.focus == 1 && !snap.tasks.is_empty() {
         let idx = clamp_sel(st.selected_task, snap.tasks.len())
         let t = snap.tasks[idx]
-        detail_lines.push("Task: ${t.id} (owner=${t.owner_home}, kind=${t.kind}, status=${t.status}, mode=${t.mode}, yolo=${t.yolo})")
+        raw_detail.push("Task: ${t.id}  [${t.status}]  owner=${t.owner_home}  kind=${t.kind}  mode=${t.mode}")
         if !t.pr_url.is_empty() {
-            detail_lines.push("PR: ${t.pr_url}")
+            raw_detail.push("PR: ${t.pr_url}")
         }
-        let start = if t.status_tail.len() > detail_rows - 2 { t.status_tail.len() - (detail_rows - 2) } else { 0 }
+        let keep = if detail_rows > 2 { detail_rows } else { 3 }
+        let start = if t.status_tail.len() > keep { t.status_tail.len() - keep } else { 0 }
         for k in start..t.status_tail.len() {
-            detail_lines.push("  ${t.status_tail[k]}")
+            raw_detail.push(t.status_tail[k].clone())
         }
     } else if !snap.secondmates.is_empty() {
         let idx = clamp_sel(st.selected_sm, snap.secondmates.len())
         let sm = snap.secondmates[idx]
-        detail_lines.push("Secondmate: ${sm.id} [${sm.status}] home=${sm.home} projects=${sm.projects}")
+        raw_detail.push("Secondmate: ${sm.id}  [${sm.status}]  home=${sm.home}  projects=${sm.projects}")
         if !sm.active_child_names.is_empty() {
-            detail_lines.push("Active children (${sm.active_child_count}): ${std.text.join(sm.active_child_names, ", ")}")
+            raw_detail.push("Active children (${sm.active_child_count}): ${std.text.join(sm.active_child_names, ", ")}")
         }
-        let avail = if detail_rows > 2 { detail_rows - 2 } else { 2 }
-        let start = if sm.status_tail.len() > avail { sm.status_tail.len() - avail } else { 0 }
+        let keep = if detail_rows > 2 { detail_rows } else { 3 }
+        let start = if sm.status_tail.len() > keep { sm.status_tail.len() - keep } else { 0 }
         for k in start..sm.status_tail.len() {
-            detail_lines.push("  ${sm.status_tail[k]}")
+            raw_detail.push(sm.status_tail[k].clone())
         }
     } else {
-        detail_lines.push("(select a secondmate or task to inspect its status tail)")
+        raw_detail.push("(select a secondmate or task to inspect its status tail)")
+    }
+
+    let wrap_w = if max_c > 6 { max_c - 4 } else { 20 }
+    let wrapped_all: Vec<str> = []
+    for dl in raw_detail {
+        let parts = wrap_text(dl, wrap_w)
+        let first_part = true
+        for part in parts {
+            if first_part {
+                wrapped_all.push("  ${part}")
+                first_part = false
+            } else {
+                wrapped_all.push("    ${part}")
+            }
+        }
     }
 
     let dl_emitted: u64 = 0
-    for dl in detail_lines {
+    for wl in wrapped_all {
         if dl_emitted >= detail_rows {
             break
         }
-        push_line(mut buf, trunc_text(dl, max_c - 1), max_c)
+        push_line(mut buf, wl, max_c)
         dl_emitted += 1
     }
     while dl_emitted < detail_rows {
@@ -287,13 +702,16 @@ priv fn render_tui_frame(snap: Snapshot, st: TuiState, cols: u64, rows: u64, col
         dl_emitted += 1
     }
 
-    // Footer status line (no trailing newline to avoid scroll)
-    let foot = if !st.status_msg.is_empty() {
-        trunc_text("  ${st.status_msg}", max_c - 1)
+    // Bottom box border
+    push_line(mut buf, box_bottom(max_c, color), max_c)
+
+    // Footer status line (no trailing newline to avoid scrolling alt screen)
+    let foot_raw = if !st.status_msg.is_empty() {
+        "  ${st.status_msg}"
     } else {
-        trunc_text("  Read-only radar | fast:2s medium:5s quota:60s | home=${snap.home}", max_c - 1)
+        "  Read-only radar · fast:2s medium:5s quota:60s · home=${snap.home}"
     }
-    buf.push_str(foot)
+    buf.push_str(clip_ansi(dim(color, foot_raw), max_c))
     buf.push_str("\x1b[K\x1b[J")
     buf
 }
@@ -302,7 +720,6 @@ pub fn run_tui(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
     let stdin_fd = std.os.from_raw(0i32)
     let stdout_fd = std.os.from_raw(1i32)
     defer {
-        // Never close stdin/stdout OS fds; release ownership back to raw
         let _ = std.os.into_raw(move stdin_fd)
         let _ = std.os.into_raw(move stdout_fd)
     }
@@ -310,7 +727,6 @@ pub fn run_tui(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
     let saved_mode: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(stdin_fd)?) } catch { std.sys.IoError { .. } => .None }
     let color = !cfg.no_color
 
-    // Enter alt screen, hide cursor
     let _ = (try { std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"))? }).is_ok()
     defer {
         if saved_mode is .Some(m) {
@@ -385,76 +801,27 @@ pub fn run_tui(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
                         quit = true
                         break
                     }
-                    let view = in_buf.view_of()
-                    let idx: u64 = 0
-                    while idx < view.len() {
-                        let b = view[idx]
-                        if b == 3u8 || b == 113u8 || b == 81u8 {
-                            // Ctrl-C or q/Q
+                    let act = apply_tui_key(mut st, snap, in_buf.view_of())
+                    match act {
+                        .Quit => {
                             quit = true
                             break
-                        } else if b == 9u8 {
-                            // Tab
-                            st.focus = (st.focus + 1) % 3
+                        }
+                        .Redraw => {
                             needs_draw = true
-                        } else if b == 106u8 {
-                            // j (down)
-                            if st.focus == 0 && !snap.secondmates.is_empty() && st.selected_sm + 1 < snap.secondmates.len() {
-                                st.selected_sm += 1
-                            } else if st.focus == 1 && !snap.tasks.is_empty() && st.selected_task + 1 < snap.tasks.len() {
-                                st.selected_task += 1
-                            }
-                            needs_draw = true
-                        } else if b == 107u8 {
-                            // k (up)
-                            if st.focus == 0 && st.selected_sm > 0 {
-                                st.selected_sm -= 1
-                            } else if st.focus == 1 && st.selected_task > 0 {
-                                st.selected_task -= 1
-                            }
-                            needs_draw = true
-                        } else if b == 13u8 || b == 10u8 {
-                            // Enter: toggle expanded detail tail
-                            st.show_detail_full = !st.show_detail_full
-                            needs_draw = true
-                        } else if b == 114u8 || b == 82u8 {
-                            // r/R: immediate full refresh
+                        }
+                        .RefreshAll => {
                             st.status_msg = "Refreshing all tiers..."
                             snap = collector.refresh(true, 8_000_000_000)
                             st.status_msg = "Refreshed."
                             needs_draw = true
-                        } else if b == 112u8 {
-                            // p: toggle repo health
+                        }
+                        .ToggleRepos => {
                             collector.include_repos = !collector.include_repos
                             snap = collector.refresh(true, 8_000_000_000)
                             needs_draw = true
-                        } else if b == 27u8 && idx + 2 < view.len() && view[idx + 1] == 91u8 {
-                            // Arrow keys ESC [ A / B / Z
-                            let code = view[idx + 2]
-                            if code == 65u8 {
-                                // Up
-                                if st.focus == 0 && st.selected_sm > 0 {
-                                    st.selected_sm -= 1
-                                } else if st.focus == 1 && st.selected_task > 0 {
-                                    st.selected_task -= 1
-                                }
-                                needs_draw = true
-                            } else if code == 66u8 {
-                                // Down
-                                if st.focus == 0 && !snap.secondmates.is_empty() && st.selected_sm + 1 < snap.secondmates.len() {
-                                    st.selected_sm += 1
-                                } else if st.focus == 1 && !snap.tasks.is_empty() && st.selected_task + 1 < snap.tasks.len() {
-                                    st.selected_task += 1
-                                }
-                                needs_draw = true
-                            } else if code == 90u8 {
-                                // Shift-Tab
-                                st.focus = if st.focus == 0 { 2 } else { st.focus - 1 }
-                                needs_draw = true
-                            }
-                            idx += 2
                         }
-                        idx += 1
+                        .None => ()
                     }
                 }
             }

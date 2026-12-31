@@ -25,8 +25,15 @@ pub fn parse_http_request(raw: str) -> HttpRequest {
     }
 }
 
-pub fn build_http_response(status_code: u64, status_text: str, content_type: str, body: str) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+pub fn build_http_response(
+    status_code: u64,
+    status_text: str,
+    content_type: str,
+    body: str,
+    head_only: bool,
+) -> std.bytes.Bytes {
+    let cap = if head_only { 256 } else { body.len() + 256 }
+    let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("HTTP/1.1 ${status_code} ${status_text}\r\n")
     out.push_str("Content-Type: ${content_type}\r\n")
     out.push_str("Content-Length: ${body.len()}\r\n")
@@ -34,7 +41,27 @@ pub fn build_http_response(status_code: u64, status_text: str, content_type: str
     out.push_str("X-Content-Type-Options: nosniff\r\n")
     out.push_str("X-Frame-Options: DENY\r\n")
     out.push_str("Connection: close\r\n\r\n")
-    out.push_str(body)
+    if !head_only {
+        out.push_str(body)
+    }
+    out
+}
+
+pub fn format_web_startup_banner(urls: NetworkUrls) -> str {
+    let out = if urls.bind_host == "127.0.0.1" {
+        "fm-pulse web v0.2.0 (read-only, localhost-only)\n"
+    } else {
+        "fm-pulse web v0.2.0 (read-only)\n"
+    }
+    if !urls.local.is_empty() {
+        out.push("  Local:     ${urls.local}\n")
+    }
+    for lan_url in urls.lan {
+        out.push("  LAN:       ${lan_url}\n")
+    }
+    if !urls.tailscale.is_empty() {
+        out.push("  Tailscale: ${urls.tailscale}\n")
+    }
     out
 }
 
@@ -44,192 +71,1216 @@ pub fn web_dashboard_html() -> str {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>fm-pulse // Fleet &amp; Local Ops Radar</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23121417'/%3E%3Ccircle cx='8' cy='8' r='4' fill='%2334d399'/%3E%3C/svg%3E">
+<title>fm-pulse — Fleet &amp; Local Ops Radar</title>
+<script>
+(function(){
+  try {
+    var t = localStorage.getItem('fm-pulse-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+})();
+</script>
 <style>
-:root{--bg:#090d14;--card:#101724;--border:#1e2a3d;--fg:#e5ecf6;--muted:#8899b4;--green:#22c55e;--cyan:#38bdf8;--amber:#f59e0b;--red:#ef4444;--purple:#a78bfa}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--fg);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:14px 18px}
-header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:12px}
-.brand{font-weight:700;font-size:15px;letter-spacing:.06em;color:var(--cyan)}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:8px;box-shadow:0 0 8px var(--green)}
-.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.pill{background:#0b111c;border:1px solid var(--border);border-radius:6px;padding:3px 8px;font-size:12px}
-.pill.g{color:var(--green)}.pill.c{color:var(--cyan)}.pill.a{color:var(--amber)}.pill.r{color:var(--red);border-color:rgba(239,68,68,.5)}.pill.p{color:var(--purple)}
-.controls{display:flex;gap:8px;align-items:center}
-button{background:#152033;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
-button:hover{border-color:var(--cyan)}
-button.active{border-color:var(--cyan);color:var(--cyan)}
-.alerts{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.45);border-radius:8px;padding:10px 12px;margin-bottom:12px}
-.alert-item{color:#fecaca;margin:2px 0}
-.ok-banner{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.3);border-radius:8px;padding:7px 12px;margin-bottom:12px;color:#86efac}
-.grid{display:grid;grid-template-columns:1fr;gap:12px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;overflow:auto}
-h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--cyan);margin-bottom:8px;display:flex;justify-content:space-between}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);padding:5px 6px;white-space:nowrap}
-td{border-bottom:1px solid rgba(30,42,61,.55);padding:6px;vertical-align:top}
-tr.clickable{cursor:pointer}
-tr.clickable:hover{background:rgba(56,189,248,.07)}
-.badge{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:700;text-transform:uppercase}
-.b-working{background:rgba(34,197,94,.16);color:var(--green)}
-.b-idle,.b-done{background:rgba(56,189,248,.14);color:var(--cyan)}
-.b-paused,.b-unlaunched{background:rgba(245,158,11,.16);color:var(--amber)}
-.b-blocked,.b-dead,.b-orphan{background:rgba(239,68,68,.2);color:var(--red)}
-.bar-wrap{width:92px;height:8px;background:#0a0f18;border:1px solid var(--border);border-radius:4px;overflow:hidden;display:inline-block;vertical-align:middle}
-.bar-fill{height:100%}
-.muted{color:var(--muted)}
-a{color:var(--cyan);text-decoration:none}a:hover{text-decoration:underline}
-pre{background:#090d14;border:1px solid var(--border);border-radius:6px;padding:8px;overflow:auto;max-height:220px;font-size:11px;color:#cbd5e1;white-space:pre-wrap}
-.hidden{display:none}
+:root {
+  --bg: #0b0c0e;
+  --surface: #121417;
+  --surface-2: #181b20;
+  --surface-hover: #1c2026;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fg: #f4f4f5;
+  --fg-2: #d4d4d8;
+  --muted: #9ca3af;
+  --ok: #34d399;
+  --ok-bg: rgba(52, 211, 153, 0.10);
+  --ok-bd: rgba(52, 211, 153, 0.24);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.10);
+  --warn-bd: rgba(251, 191, 36, 0.26);
+  --err: #fb7185;
+  --err-bg: rgba(251, 113, 133, 0.10);
+  --err-bd: rgba(251, 113, 133, 0.28);
+  --idle: #94a3b8;
+  --idle-bg: rgba(148, 163, 184, 0.10);
+  --idle-bd: rgba(148, 163, 184, 0.20);
+  --bar-track: rgba(255, 255, 255, 0.07);
+  --link: #e4e4e7;
+  --backdrop: rgba(0, 0, 0, 0.56);
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+[data-theme="light"] {
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-hover: #f0f1f3;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --fg: #111827;
+  --fg-2: #374151;
+  --muted: #6b7280;
+  --ok: #059669;
+  --ok-bg: rgba(5, 150, 105, 0.08);
+  --ok-bd: rgba(5, 150, 105, 0.24);
+  --warn: #b45309;
+  --warn-bg: rgba(217, 119, 6, 0.08);
+  --warn-bd: rgba(217, 119, 6, 0.26);
+  --err: #e11d48;
+  --err-bg: rgba(225, 29, 72, 0.08);
+  --err-bd: rgba(225, 29, 72, 0.24);
+  --idle: #475569;
+  --idle-bg: rgba(71, 85, 105, 0.08);
+  --idle-bd: rgba(71, 85, 105, 0.18);
+  --bar-track: rgba(15, 23, 42, 0.08);
+  --link: #111827;
+  --backdrop: rgba(15, 23, 42, 0.32);
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  min-height: 100vh;
+}
+::selection { background: rgba(148, 163, 184, 0.28); }
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.muted { color: var(--muted); }
+.hidden { display: none !important; }
+a {
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+a:hover { text-decoration-color: var(--fg); }
+
+.shell {
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 18px 24px 40px;
+}
+
+/* Top bar */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wordmark {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+}
+.ver {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.live-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+.live-dot.err { background: var(--err); }
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  white-space: nowrap;
+}
+.btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+.btn:focus-visible {
+  outline: 2px solid var(--fg-2);
+  outline-offset: 2px;
+}
+.btn.active {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+.btn-icon {
+  width: 34px;
+  padding: 0;
+}
+.btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Network drawer bar */
+.net-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.net-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+}
+.net-rows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.net-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  max-width: 100%;
+}
+.net-label { color: var(--muted); font-weight: 500; }
+.net-url { color: var(--fg); overflow-wrap: anywhere; }
+.copy-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.copy-btn:hover { color: var(--fg); border-color: var(--border-strong); }
+
+/* KPI strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.kpi-val {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  line-height: 1.2;
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi.tone-ok .kpi-val { color: var(--ok); }
+.kpi.tone-warn .kpi-val { color: var(--warn); }
+.kpi.tone-err .kpi-val { color: var(--err); }
+
+/* Alerts callout */
+.banner-ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 14px;
+  margin-bottom: 16px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.banner-alert {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-bd);
+  border-left: 3px solid var(--warn);
+  border-radius: 10px;
+  padding: 11px 14px;
+  margin-bottom: 16px;
+}
+.banner-alert.critical {
+  background: var(--err-bg);
+  border-color: var(--err-bd);
+  border-left-color: var(--err);
+}
+.banner-alert-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.alert-row {
+  font-size: 12.5px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.alert-kind {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-right: 6px;
+  color: var(--warn);
+}
+.alert-row.critical .alert-kind { color: var(--err); }
+
+/* Sections & Surfaces */
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.split-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  min-width: 0;
+  overflow: hidden;
+}
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  letter-spacing: -0.01em;
+}
+.panel-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+.panel-body {
+  padding: 14px 16px;
+}
+
+/* Tables (Desktop) */
+.desktop-table { width: 100%; overflow-x: auto; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  color: var(--fg-2);
+}
+tbody tr:last-child td { border-bottom: none; }
+tbody tr.clickable { cursor: pointer; transition: background-color 100ms ease; }
+tbody tr.clickable:hover { background: var(--surface-hover); }
+.cell-primary { color: var(--fg); font-weight: 500; }
+.cell-trunc {
+  max-width: 340px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.empty-row {
+  padding: 18px 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* Mobile stacked cards */
+.mobile-cards { display: none; }
+.m-card {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.m-card:last-child { border-bottom: none; }
+.m-card.clickable { cursor: pointer; }
+.m-card.clickable:active { background: var(--surface-hover); }
+.m-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.m-card-id {
+  font-weight: 600;
+  color: var(--fg);
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.m-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.m-status-line {
+  font-size: 12.5px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+/* Status badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.badge::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.b-working, .b-ok, .b-clean { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-bd); }
+.b-paused, .b-unlaunched, .b-dirty, .b-degraded { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-bd); }
+.b-blocked, .b-dead, .b-orphan, .b-error, .b-down { color: var(--err); background: var(--err-bg); border-color: var(--err-bd); }
+.b-idle, .b-done, .b-unknown, .b-missing { color: var(--idle); background: var(--idle-bg); border-color: var(--idle-bd); }
+
+/* Progress bars */
+.bar {
+  width: 100%;
+  height: 5px;
+  background: var(--bar-track);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.bar.inline { width: 88px; display: inline-block; vertical-align: middle; }
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+.bar-fill.ok { background: var(--ok); }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.err { background: var(--err); }
+
+/* Backlog */
+.backlog-wrap {
+  border-top: 1px solid var(--border);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.backlog-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.backlog-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.backlog-chip {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--fg-2);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Infra rows */
+.infra-list { display: flex; flex-direction: column; gap: 14px; }
+.infra-block { display: flex; flex-direction: column; gap: 6px; }
+.infra-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.infra-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  min-width: 0;
+}
+.infra-row-main { min-width: 0; overflow-wrap: anywhere; }
+.quota-notes {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Detail Drawer */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  z-index: 40;
+  display: flex;
+  justify-content: flex-end;
+}
+.drawer {
+  width: min(560px, 100%);
+  height: 100%;
+  background: var(--surface);
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.drawer-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.drawer-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: 6px 12px;
+  font-size: 12.5px;
+}
+.kv-k { color: var(--muted); }
+.kv-v { color: var(--fg-2); overflow-wrap: anywhere; }
+.log-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+@media (max-width: 1080px) {
+  .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .split-2 { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .shell { padding: 12px 14px 32px; }
+  .topbar { gap: 10px; padding-bottom: 12px; margin-bottom: 12px; }
+  .controls { width: 100%; justify-content: flex-start; }
+  .btn { min-height: 40px; padding: 0 13px; font-size: 13px; }
+  .btn-icon { width: 40px; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kpi { padding: 10px 12px; }
+  .kpi-val { font-size: 19px; }
+  .desktop-table { display: none; }
+  .mobile-cards { display: block; }
+  .panel-head { padding: 11px 14px; }
+  .panel-body { padding: 12px 14px; }
+  .drawer-backdrop { align-items: flex-end; }
+  .drawer {
+    width: 100%;
+    height: min(82vh, 100%);
+    border-left: none;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 14px 14px 0 0;
+  }
+}
 </style>
 </head>
 <body>
-<header>
-  <div><span class="dot" id="dot"></span><span class="brand">FM-PULSE</span> <span class="muted" id="meta">connecting...</span></div>
-  <div class="pills" id="pills"></div>
-  <div class="controls">
-    <button id="btnRepos">Repos: OFF</button>
-    <button id="btnRefresh">Refresh</button>
-  </div>
-</header>
-<div id="alerts"></div>
-<div class="grid">
-  <div class="card">
-    <h2><span>Dynamic Secondmates</span><span class="muted" id="smCount"></span></h2>
-    <table id="smTable"><thead><tr><th>ID</th><th>Status</th><th>Harness / Model</th><th>Endpoint</th><th>Children</th><th>Inbox</th><th>Age</th><th>Latest Status</th></tr></thead><tbody></tbody></table>
-  </div>
-  <div class="card hidden" id="detailCard">
-    <h2><span id="detailTitle">Detail</span><button id="btnCloseDetail">Close</button></h2>
-    <pre id="detailBody"></pre>
-  </div>
-  <div class="card">
-    <h2><span>Active Ships, Scouts &amp; Open PRs</span><span class="muted" id="taskCount"></span></h2>
-    <table id="taskTable"><thead><tr><th>ID</th><th>Owner</th><th>Project</th><th>Kind</th><th>Mode/Yolo</th><th>Status</th><th>Age</th><th>PR / Latest</th></tr></thead><tbody></tbody></table>
-    <div id="backlogBox" style="margin-top:10px"></div>
-  </div>
-  <div class="grid2">
-    <div class="card">
-      <h2><span>AI Quota Pools</span><span class="muted" id="quotaStatus"></span></h2>
-      <table id="quotaTable"><thead><tr><th>Pool</th><th>Rem%</th><th>Bar</th><th>Prio</th><th>Runway</th><th>Usable</th><th>Resets</th></tr></thead><tbody></tbody></table>
-      <div id="quotaNotes" class="muted" style="margin-top:6px;font-size:11px"></div>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="wordmark">fm-pulse</span>
+      <span class="ver mono">v0.2.0</span>
+      <span class="live-wrap">
+        <span class="live-dot" id="liveDot"></span>
+        <span id="liveAge" class="mono">connecting</span>
+        <span class="muted" id="homeName"></span>
+      </span>
     </div>
-    <div class="card">
-      <h2><span>Local Services &amp; Hardware</span><span class="muted">100% Read-Only</span></h2>
-      <div id="infraBox"></div>
+    <div class="controls">
+      <button class="btn hidden" id="btnNet" type="button">Network</button>
+      <button class="btn" id="btnRepos" type="button">Repos</button>
+      <button class="btn" id="btnRefresh" type="button">Refresh</button>
+      <button class="btn btn-icon" id="btnTheme" type="button" aria-label="Toggle theme" title="Toggle light/dark theme">
+        <svg id="iconSun" class="hidden" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg id="iconMoon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+      </button>
     </div>
-  </div>
-  <div class="card hidden" id="reposCard">
-    <h2><span>Registered Repos Health</span><span class="muted" id="repoCount"></span></h2>
-    <table id="repoTable"><thead><tr><th>Repo</th><th>Branch</th><th>Status</th><th>Mode</th></tr></thead><tbody></tbody></table>
+  </header>
+
+  <section class="net-panel hidden" id="netPanel">
+    <div class="net-head">
+      <span>Reachable URLs (read-only)</span>
+      <span class="mono" id="netBind"></span>
+    </div>
+    <div class="net-rows" id="netRows"></div>
+  </section>
+
+  <section class="kpi-grid" id="kpiGrid"></section>
+
+  <section id="alertsHost"></section>
+
+  <main class="stack">
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Secondmates</h2>
+        <span class="panel-meta mono" id="smCount">0</span>
+      </div>
+      <div class="desktop-table">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Status</th>
+              <th>Harness / Model</th>
+              <th>Endpoint</th>
+              <th>Children</th>
+              <th>Inbox</th>
+              <th>Age</th>
+              <th>Latest Status</th>
+            </tr>
+          </thead>
+          <tbody id="smTbody"></tbody>
+        </table>
+      </div>
+      <div class="mobile-cards" id="smCards"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Active Ships, Scouts &amp; Open PRs</h2>
+        <span class="panel-meta mono" id="taskCount">0</span>
+      </div>
+      <div class="desktop-table">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Owner</th>
+              <th>Project</th>
+              <th>Kind</th>
+              <th>Mode</th>
+              <th>Status</th>
+              <th>Age</th>
+              <th>PR / Latest</th>
+            </tr>
+          </thead>
+          <tbody id="taskTbody"></tbody>
+        </table>
+      </div>
+      <div class="mobile-cards" id="taskCards"></div>
+      <div id="backlogWrap" class="backlog-wrap hidden"></div>
+    </section>
+
+    <div class="split-2">
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">AI Quota Pools</h2>
+          <span class="panel-meta mono" id="quotaStatus">-</span>
+        </div>
+        <div class="desktop-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Pool</th>
+                <th>Remaining</th>
+                <th>Bar</th>
+                <th>Runway</th>
+                <th>Usable</th>
+              </tr>
+            </thead>
+            <tbody id="quotaTbody"></tbody>
+          </table>
+        </div>
+        <div class="mobile-cards" id="quotaCards"></div>
+        <div id="quotaNotes" class="quota-notes hidden"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Local Services &amp; Hardware</h2>
+          <span class="panel-meta">Read-only</span>
+        </div>
+        <div class="panel-body">
+          <div class="infra-list" id="infraBox"></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel hidden" id="reposPanel">
+      <div class="panel-head">
+        <h2 class="panel-title">Registered Repos Health</h2>
+        <span class="panel-meta mono" id="repoCount">0</span>
+      </div>
+      <div class="desktop-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Repo</th>
+              <th>Branch</th>
+              <th>Status</th>
+              <th>Mode</th>
+            </tr>
+          </thead>
+          <tbody id="repoTbody"></tbody>
+        </table>
+      </div>
+      <div class="mobile-cards" id="repoCards"></div>
+    </section>
+  </main>
+</div>
+
+<div class="drawer-backdrop hidden" id="drawerBackdrop" role="dialog" aria-modal="true">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div class="drawer-title" id="drawerTitle">Detail</div>
+      <button class="btn" id="btnCloseDrawer" type="button">Close</button>
+    </div>
+    <div class="drawer-body">
+      <div class="kv-grid" id="drawerMeta"></div>
+      <div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px">Status Tail</div>
+        <pre class="log-box" id="drawerLog"></pre>
+      </div>
+    </div>
   </div>
 </div>
+
 <script>
 let includeRepos = false;
 let lastSnap = null;
+let lastFetchedMs = 0;
+
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const badge = st => `<span class="badge b-${esc(st)}">${esc(st)}</span>`;
+const badge = st => `<span class="badge b-${esc(st || 'unknown')}">${esc(st || 'unknown')}</span>`;
 const fmtSec = s => {
-  s = Number(s||0); if (s <= 0) return '0m';
-  const m = Math.floor(s/60); if (m < 60) return m+'m';
-  const h = Math.floor(m/60); if (h < 48) return h+'h'+(m%60? (m%60)+'m':'');
-  return Math.floor(h/24)+'d'+(h%24? (h%24)+'h':'');
+  s = Number(s || 0);
+  if (s <= 0) return '0m';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm';
+  const h = Math.floor(m / 60);
+  if (h < 48) return h + 'h' + (m % 60 ? (m % 60) + 'm' : '');
+  return Math.floor(h / 24) + 'd' + (h % 24 ? (h % 24) + 'h' : '');
 };
-function showDetail(title, lines) {
-  document.getElementById('detailTitle').textContent = title;
-  document.getElementById('detailBody').textContent = (lines && lines.length) ? lines.join('\n') : '(no status tail)';
-  document.getElementById('detailCard').classList.remove('hidden');
+const fmtGb = mb => (Number(mb || 0) / 1024).toFixed(1);
+const barTone = (pct, invert) => {
+  if (invert) return pct >= 85 ? 'err' : (pct >= 70 ? 'warn' : 'ok');
+  return pct < 15 ? 'err' : (pct < 40 ? 'warn' : 'ok');
+};
+
+function syncThemeIcons() {
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  document.getElementById('iconSun').classList.toggle('hidden', !isLight);
+  document.getElementById('iconMoon').classList.toggle('hidden', isLight);
 }
-document.getElementById('btnCloseDetail').onclick = () => document.getElementById('detailCard').classList.add('hidden');
+syncThemeIcons();
+
+document.getElementById('btnTheme').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  const next = cur === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('fm-pulse-theme', next); } catch (e) {}
+  syncThemeIcons();
+};
+
+document.getElementById('btnNet').onclick = () => {
+  const p = document.getElementById('netPanel');
+  const open = p.classList.toggle('hidden');
+  document.getElementById('btnNet').classList.toggle('active', !open);
+};
+
 document.getElementById('btnRepos').onclick = () => {
   includeRepos = !includeRepos;
   const b = document.getElementById('btnRepos');
-  b.textContent = includeRepos ? 'Repos: ON' : 'Repos: OFF';
+  b.textContent = includeRepos ? 'Repos: On' : 'Repos';
   b.classList.toggle('active', includeRepos);
-  load();
+  load(false);
 };
+
 document.getElementById('btnRefresh').onclick = () => load(true);
+
+function openDrawer(title, metaPairs, lines) {
+  document.getElementById('drawerTitle').textContent = title;
+  document.getElementById('drawerMeta').innerHTML = metaPairs
+    .filter(([, v]) => v !== '' && v != null)
+    .map(([k, v, isHtml]) => `<div class="kv-k">${esc(k)}</div><div class="kv-v mono">${isHtml ? v : esc(v)}</div>`)
+    .join('');
+  document.getElementById('drawerLog').textContent = (lines && lines.length) ? lines.join('\n') : '(no status tail recorded)';
+  document.getElementById('drawerBackdrop').classList.remove('hidden');
+}
+function closeDrawer() {
+  document.getElementById('drawerBackdrop').classList.add('hidden');
+}
+document.getElementById('btnCloseDrawer').onclick = closeDrawer;
+document.getElementById('drawerBackdrop').onclick = e => {
+  if (e.target.id === 'drawerBackdrop') closeDrawer();
+};
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeDrawer();
+});
+
+function updateAgeTick() {
+  if (!lastFetchedMs) return;
+  const sec = Math.max(0, Math.floor((Date.now() - lastFetchedMs) / 1000));
+  document.getElementById('liveAge').textContent = sec <= 1 ? 'live · just now' : `live · ${sec}s ago`;
+}
+setInterval(updateAgeTick, 1000);
+
+function renderNetwork(net) {
+  const btn = document.getElementById('btnNet');
+  const rows = [];
+  if (net && net.local) rows.push(['Local', net.local]);
+  if (net && Array.isArray(net.lan)) net.lan.forEach(u => rows.push(['LAN', u]));
+  if (net && net.tailscale) rows.push(['Tailscale', net.tailscale]);
+  if (!rows.length) {
+    btn.classList.add('hidden');
+    return;
+  }
+  btn.classList.remove('hidden');
+  document.getElementById('netBind').textContent = net.bind_host ? `bind ${net.bind_host}` : '';
+  const host = document.getElementById('netRows');
+  host.innerHTML = rows.map(([label, url]) =>
+    `<div class="net-chip"><span class="net-label">${esc(label)}</span><span class="net-url mono">${esc(url)}</span><button class="copy-btn" type="button" data-copy="${esc(url)}">Copy</button></div>`
+  ).join('');
+  host.querySelectorAll('button[data-copy]').forEach(b => {
+    b.onclick = () => {
+      const val = b.dataset.copy;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val).then(() => {
+          b.textContent = 'Copied';
+          setTimeout(() => { b.textContent = 'Copy'; }, 1200);
+        }).catch(() => {});
+      }
+    };
+  });
+}
+
 function render(d) {
   lastSnap = d;
-  document.getElementById('dot').style.background = '#22c55e';
-  document.getElementById('meta').textContent = `home=${d.home} | ${d.refreshed_at_iso}`;
-  const s = d.summary;
-  document.getElementById('pills').innerHTML =
-    `<span class="pill g">working:${s.working}</span>`+
-    `<span class="pill c">idle/done:${s.idle_done}</span>`+
-    `<span class="pill a">paused:${s.paused}</span>`+
-    `<span class="pill ${s.blocked_dead_orphan?'r':''}">bad:${s.blocked_dead_orphan}</span>`+
-    `<span class="pill ${s.open_decisions?'r':''}">decisions:${s.open_decisions}</span>`+
-    `<span class="pill p">pr-watch:${s.open_pr_watch}</span>`+
-    `<span class="pill">RAM ${s.ram_used_mb}/${s.ram_total_mb}MB (${s.ram_pct}%)</span>`;
-  const alEl = document.getElementById('alerts');
-  if (d.alerts && d.alerts.length) {
-    alEl.innerHTML = `<div class="alerts"><strong>ALERTS &amp; OPEN DECISIONS (${d.alerts.length})</strong>`+
-      d.alerts.map(a => `<div class="alert-item">[${esc(a.kind)}] <strong>${esc(a.source)}</strong>${a.key?` [key=${esc(a.key)}]`:''}: ${esc(a.message)}</div>`).join('')+`</div>`;
+  lastFetchedMs = Date.now();
+  document.getElementById('liveDot').classList.remove('err');
+  updateAgeTick();
+  const baseHome = (d.home || '').split('/').filter(Boolean).pop() || d.home || '';
+  document.getElementById('homeName').textContent = baseHome ? `· ${baseHome}` : '';
+  renderNetwork(d.network);
+
+  const s = d.summary || {};
+  const ramPct = Math.max(0, Math.min(100, Number(s.ram_pct || 0)));
+  const gpuOk = d.gpu && d.gpu.status === 'ok';
+  const gpuVal = gpuOk ? `${esc(d.gpu.temp_c_str)}°C` : esc((d.llm && d.llm.health_status) || 'n/a');
+  const gpuSub = gpuOk
+    ? `VRAM ${d.gpu.mem_used_mb}/${d.gpu.mem_total_mb}M (${d.gpu.mem_pct}%)`
+    : `LLM ${esc((d.llm && d.llm.health_status) || 'down')}`;
+  const gpuTone = gpuOk && d.gpu.temp_c >= 80 ? 'tone-err' : (gpuOk ? '' : '');
+
+  document.getElementById('kpiGrid').innerHTML =
+    `<div class="kpi ${s.working > 0 ? 'tone-ok' : ''}">
+      <div class="kpi-label">Working</div>
+      <div class="kpi-val mono">${Number(s.working || 0)}</div>
+      <div class="kpi-sub mono">${Number(s.idle_done || 0)} idle · ${Number(s.paused || 0)} paused</div>
+    </div>` +
+    `<div class="kpi">
+      <div class="kpi-label">Secondmates</div>
+      <div class="kpi-val mono">${Number(s.secondmate_count || 0)}</div>
+      <div class="kpi-sub">${d.secondmates.filter(x => x.status === 'working').length} active</div>
+    </div>` +
+    `<div class="kpi">
+      <div class="kpi-label">Active Ships</div>
+      <div class="kpi-val mono">${Number(s.task_count || 0)}</div>
+      <div class="kpi-sub mono">${Number(s.open_pr_watch || 0)} PR watch</div>
+    </div>` +
+    `<div class="kpi ${s.open_decisions > 0 || s.blocked_dead_orphan > 0 ? 'tone-err' : ''}">
+      <div class="kpi-label">Open Decisions</div>
+      <div class="kpi-val mono">${Number(s.open_decisions || 0)}</div>
+      <div class="kpi-sub mono">${Number(s.blocked_dead_orphan || 0)} blocked/bad</div>
+    </div>` +
+    `<div class="kpi">
+      <div class="kpi-label"><span>WSL RAM</span><span class="mono">${ramPct}%</span></div>
+      <div class="kpi-val mono">${fmtGb(s.ram_used_mb)}<span style="font-size:13px;font-weight:400;color:var(--muted)"> / ${fmtGb(s.ram_total_mb)}G</span></div>
+      <div class="bar"><div class="bar-fill ${barTone(ramPct, true)}" style="width:${ramPct}%"></div></div>
+    </div>` +
+    `<div class="kpi ${gpuTone}">
+      <div class="kpi-label">GPU / LLM</div>
+      <div class="kpi-val mono">${gpuVal}</div>
+      <div class="kpi-sub mono">${gpuSub}</div>
+    </div>`;
+
+  // Alerts
+  const alHost = document.getElementById('alertsHost');
+  const alerts = d.alerts || [];
+  if (!alerts.length) {
+    alHost.innerHTML = `<div class="banner-ok"><span class="live-dot"></span><span>All systems nominal — 0 active alerts, 0 open decisions</span></div>`;
   } else {
-    alEl.innerHTML = `<div class="ok-banner">All clear — 0 active alerts, 0 open decisions</div>`;
+    const hasCrit = alerts.some(a => a.severity === 'critical');
+    alHost.innerHTML = `<div class="banner-alert ${hasCrit ? 'critical' : ''}">
+      <div class="banner-alert-title"><span>Alerts &amp; Open Decisions</span><span class="mono">${alerts.length}</span></div>
+      <div class="alert-list">${alerts.map(a =>
+        `<div class="alert-row ${a.severity === 'critical' ? 'critical' : ''}">
+          <span class="alert-kind">${esc(a.kind)}</span><strong>${esc(a.source)}</strong>${a.key ? ` <span class="mono muted">[${esc(a.key)}]</span>` : ''}: ${esc(a.message)}
+        </div>`
+      ).join('')}</div>
+    </div>`;
   }
-  document.getElementById('smCount').textContent = `${d.secondmates.length} discovered`;
-  const smT = document.querySelector('#smTable tbody');
-  smT.innerHTML = d.secondmates.map((sm, idx) => {
+
+  // Secondmates
+  const sms = d.secondmates || [];
+  document.getElementById('smCount').textContent = `${sms.length} discovered`;
+  const smTbody = document.getElementById('smTbody');
+  smTbody.innerHTML = sms.length ? sms.map((sm, idx) => {
+    const hm = [sm.harness, sm.model].filter(Boolean).join(' / ') || '—';
     const ch = sm.active_child_count ? `${sm.active_child_count} (${sm.active_child_names.join(', ')})` : (sm.total_child_count ? `0/${sm.total_child_count}` : '0');
-    const hm = [sm.harness, sm.model].filter(Boolean).join('/') || '-';
-    return `<tr class="clickable" data-sm="${idx}"><td><strong>${esc(sm.id)}</strong></td><td>${badge(sm.status)}</td><td>${esc(hm)}</td><td class="muted">${esc(sm.window||'-')}</td><td>${esc(ch)}</td><td>${sm.unread_inbox}</td><td class="muted">${esc(sm.latest_status_age)}</td><td>${esc(sm.latest_status_line||'-')}</td></tr>`;
-  }).join('') || '<tr><td colspan="8" class="muted">None discovered</td></tr>';
-  smT.querySelectorAll('tr[data-sm]').forEach(tr => tr.onclick = () => {
-    const sm = d.secondmates[Number(tr.dataset.sm)];
-    showDetail(`Secondmate: ${sm.id} (${sm.status})`, [`home: ${sm.home}`, `projects: ${sm.projects}`, '', ...(sm.status_tail||[])]);
-  });
+    return `<tr class="clickable" data-sm="${idx}">
+      <td class="cell-primary">${esc(sm.id)}</td>
+      <td>${badge(sm.status)}</td>
+      <td class="mono">${esc(hm)}</td>
+      <td class="mono muted">${esc(sm.window || '—')}</td>
+      <td class="mono">${esc(ch)}</td>
+      <td class="mono">${Number(sm.unread_inbox || 0)}</td>
+      <td class="mono muted">${esc(sm.latest_status_age || '—')}</td>
+      <td class="cell-trunc" title="${esc(sm.latest_status_line || '')}">${esc(sm.latest_status_line || '—')}</td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="8" class="empty-row">No secondmates discovered</td></tr>`;
 
-  document.getElementById('taskCount').textContent = `${d.tasks.length} tracked`;
-  const tT = document.querySelector('#taskTable tbody');
-  tT.innerHTML = d.tasks.map((t, idx) => {
-    const info = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noreferrer">${esc(t.pr_url)}</a>` : esc(t.latest_status_line||'-');
-    const my = [t.mode, t.yolo?`yolo=${t.yolo}`:''].filter(Boolean).join(' ') || '-';
-    return `<tr class="clickable" data-tk="${idx}"><td><strong>${esc(t.id)}</strong></td><td>${esc(t.owner_home)}</td><td>${esc(t.project||'-')}</td><td>${esc(t.kind)}</td><td class="muted">${esc(my)}</td><td>${badge(t.status)}</td><td class="muted">${esc(t.latest_status_age)}</td><td>${info}</td></tr>`;
-  }).join('') || '<tr><td colspan="8" class="muted">No active ships or scouts</td></tr>';
-  tT.querySelectorAll('tr[data-tk]').forEach(tr => tr.onclick = () => {
-    const t = d.tasks[Number(tr.dataset.tk)];
-    showDetail(`Task: ${t.id} (${t.owner_home})`, [`branch: ${t.branch}`, `pr: ${t.pr_url}`, '', ...(t.status_tail||[])]);
-  });
+  const smCards = document.getElementById('smCards');
+  smCards.innerHTML = sms.length ? sms.map((sm, idx) => {
+    const hm = [sm.harness, sm.model].filter(Boolean).join(' / ') || '—';
+    const ch = sm.active_child_count ? `${sm.active_child_count} active` : '0 active';
+    return `<div class="m-card clickable" data-sm="${idx}">
+      <div class="m-card-top">
+        <span class="m-card-id">${esc(sm.id)}</span>
+        ${badge(sm.status)}
+      </div>
+      <div class="m-meta-row mono">
+        <span>${esc(hm)}</span>
+        <span>children: ${esc(ch)}</span>
+        <span>inbox: ${Number(sm.unread_inbox || 0)}</span>
+        <span>${esc(sm.latest_status_age || '—')}</span>
+      </div>
+      <div class="m-status-line">${esc(sm.latest_status_line || 'No status recorded')}</div>
+    </div>`;
+  }).join('') : `<div class="empty-row">No secondmates discovered</div>`;
 
-  const bl = [];
-  if (d.backlog_in_flight.length) bl.push(`<div class="muted"><strong>In flight (${d.backlog_in_flight.length}):</strong> `+d.backlog_in_flight.map(b=>`[${esc(b.owner_home)}] ${esc(b.id)}`).join(' · ')+`</div>`);
-  if (d.backlog_queued.length) bl.push(`<div class="muted"><strong>Queued (${d.backlog_queued.length}):</strong> `+d.backlog_queued.map(b=>`[${esc(b.owner_home)}] ${esc(b.id)}${b.hold?' (HOLD)':''}`).join(' · ')+`</div>`);
-  document.getElementById('backlogBox').innerHTML = bl.join('');
+  const bindSm = el => {
+    el.querySelectorAll('[data-sm]').forEach(node => {
+      node.onclick = () => {
+        const sm = sms[Number(node.dataset.sm)];
+        if (!sm) return;
+        openDrawer(`Secondmate · ${sm.id}`, [
+          ['Status', sm.status],
+          ['Home', sm.home || '—'],
+          ['Projects', sm.projects || '—'],
+          ['Model', [sm.harness, sm.model, sm.effort].filter(Boolean).join(' / ') || '—'],
+          ['Endpoint', sm.window || '—'],
+          ['Children', sm.active_child_names && sm.active_child_names.length ? sm.active_child_names.join(', ') : 'none'],
+        ], sm.status_tail);
+      };
+    });
+  };
+  bindSm(smTbody);
+  bindSm(smCards);
 
-  document.getElementById('quotaStatus').textContent = d.quota_status;
-  document.querySelector('#quotaTable tbody').innerHTML = d.quotas.map(q => {
-    const p = Math.max(0, Math.min(100, q.effective_percent_remaining));
-    const col = p < 15 ? '#ef4444' : (p < 40 ? '#f59e0b' : '#22c55e');
-    return `<tr><td>${esc(q.provider)}/${esc(q.scope)}</td><td>${q.effective_percent_remaining}%</td><td><span class="bar-wrap"><span class="bar-fill" style="width:${p}%;background:${col}"></span></span></td><td>${esc(q.spend_priority)}</td><td>${esc(q.runway)}</td><td>${fmtSec(q.usable_runway_seconds)}</td><td class="muted">${esc(q.resets_at)}</td></tr>`;
-  }).join('') || `<tr><td colspan="7" class="muted">No pools (${esc(d.quota_status)})</td></tr>`;
-  document.getElementById('quotaNotes').innerHTML = (d.quota_attention||[]).map(n=>`${esc(n.provider)}/${esc(n.scope)}: ${esc(n.kind)} (${esc(n.detail)})`).join(' · ');
+  // Tasks & Backlog
+  const tasks = d.tasks || [];
+  document.getElementById('taskCount').textContent = `${tasks.length} tracked`;
+  const taskTbody = document.getElementById('taskTbody');
+  taskTbody.innerHTML = tasks.length ? tasks.map((t, idx) => {
+    const modeStr = [t.mode, t.yolo ? `yolo=${t.yolo}` : ''].filter(Boolean).join(' · ') || '—';
+    const info = t.pr_url
+      ? `<a class="mono" href="${esc(t.pr_url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">${esc(t.pr_url)}</a>`
+      : esc(t.latest_status_line || '—');
+    return `<tr class="clickable" data-tk="${idx}">
+      <td class="cell-primary">${esc(t.id)}</td>
+      <td>${esc(t.owner_home)}</td>
+      <td>${esc(t.project || '—')}</td>
+      <td class="muted">${esc(t.kind)}</td>
+      <td class="mono muted">${esc(modeStr)}</td>
+      <td>${badge(t.status)}</td>
+      <td class="mono muted">${esc(t.latest_status_age || '—')}</td>
+      <td class="cell-trunc" title="${esc(t.pr_url || t.latest_status_line || '')}">${info}</td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="8" class="empty-row">No active ships or scouts</td></tr>`;
 
-  const dockerHtml = d.docker.status === 'ok'
-    ? (d.docker.containers.length ? d.docker.containers.map(c=>`<div><strong>${esc(c.name)}</strong> — ${esc(c.status)} <span class="muted">${esc(c.ports)}</span></div>`).join('') : '<div class="muted">0 running containers</div>')
-    : '<div class="muted">unavailable</div>';
-  const gpuHtml = d.gpu.status === 'ok'
-    ? `<div><strong>${esc(d.gpu.name)}</strong> — <span style="color:${d.gpu.temp_c>=80?'#ef4444':'#22c55e'}">${esc(d.gpu.temp_c_str)} °C</span> · VRAM ${d.gpu.mem_used_mb}/${d.gpu.mem_total_mb} MB (${d.gpu.mem_pct}%)</div>`
-    : '<div class="muted">unavailable</div>';
-  const llmPid = !d.llm.pid_file_exists ? 'no pidfile' : (d.llm.pid_alive ? `pid ${d.llm.pid} alive` : `pid ${d.llm.pid} dead`);
-  document.getElementById('infraBox').innerHTML =
-    `<div style="margin-bottom:8px"><strong style="color:var(--cyan)">Docker (${esc(d.docker.status)}):</strong>${dockerHtml}</div>`+
-    `<div style="margin-bottom:8px"><strong style="color:var(--cyan)">GPU:</strong>${gpuHtml}</div>`+
-    `<div><strong style="color:var(--cyan)">Local LLM:</strong> ${esc(llmPid)} · ${esc(d.llm.health_url||'http://127.0.0.1:8088/health')} = <strong>${esc(d.llm.health_status)}</strong> (${d.llm.health_latency_ms}ms)</div>`+
-    (d.llm.temp_guard_last_line ? `<div class="muted" style="margin-top:4px">temp-log: ${esc(d.llm.temp_guard_last_line)}</div>` : '');
+  const taskCards = document.getElementById('taskCards');
+  taskCards.innerHTML = tasks.length ? tasks.map((t, idx) => {
+    const info = t.pr_url
+      ? `<a class="mono" href="${esc(t.pr_url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">${esc(t.pr_url)}</a>`
+      : esc(t.latest_status_line || 'No status recorded');
+    return `<div class="m-card clickable" data-tk="${idx}">
+      <div class="m-card-top">
+        <span class="m-card-id">${esc(t.id)}</span>
+        ${badge(t.status)}
+      </div>
+      <div class="m-meta-row mono">
+        <span>${esc(t.owner_home)}</span>
+        <span>${esc(t.project || '—')}</span>
+        <span>${esc(t.kind)}</span>
+        <span>${esc(t.latest_status_age || '—')}</span>
+      </div>
+      <div class="m-status-line">${info}</div>
+    </div>`;
+  }).join('') : `<div class="empty-row">No active ships or scouts</div>`;
 
-  const rc = document.getElementById('reposCard');
-  if (d.repos_enabled) {
-    rc.classList.remove('hidden');
-    document.getElementById('repoCount').textContent = `${d.repos.length} repos`;
-    document.querySelector('#repoTable tbody').innerHTML = d.repos.map(r =>
-      `<tr><td><strong>${esc(r.name)}</strong></td><td class="muted">${esc(r.branch||'-')}</td><td>${r.status==='clean'?'<span class="badge b-working">clean</span>':`<span class="badge b-paused">${esc(r.status)}${r.dirty_files?` (${r.dirty_files})`:''}</span>`}</td><td class="muted">${esc(r.mode)}</td></tr>`
-    ).join('');
+  const bindTk = el => {
+    el.querySelectorAll('[data-tk]').forEach(node => {
+      node.onclick = () => {
+        const t = tasks[Number(node.dataset.tk)];
+        if (!t) return;
+        const prHtml = t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noreferrer">${esc(t.pr_url)}</a>` : '';
+        openDrawer(`Task · ${t.id}`, [
+          ['Owner', t.owner_home],
+          ['Status', t.status],
+          ['Project', t.project || '—'],
+          ['Branch', t.branch || '—'],
+          ['PR', prHtml, true],
+          ['Model', [t.harness, t.model].filter(Boolean).join(' / ') || '—'],
+        ], t.status_tail);
+      };
+    });
+  };
+  bindTk(taskTbody);
+  bindTk(taskCards);
+
+  const blWrap = document.getElementById('backlogWrap');
+  const inf = d.backlog_in_flight || [];
+  const qd = d.backlog_queued || [];
+  if (inf.length || qd.length) {
+    blWrap.classList.remove('hidden');
+    let html = '';
+    if (inf.length) {
+      html += `<div><div class="backlog-group-title">In flight (${inf.length})</div><div class="backlog-items">` +
+        inf.map(b => `<span class="backlog-chip"><span class="mono muted">${esc(b.owner_home)}</span> ${esc(b.id)}</span>`).join('') +
+        `</div></div>`;
+    }
+    if (qd.length) {
+      html += `<div><div class="backlog-group-title">Queued (${qd.length})</div><div class="backlog-items">` +
+        qd.map(b => `<span class="backlog-chip"><span class="mono muted">${esc(b.owner_home)}</span> ${esc(b.id)}${b.hold ? ' · HOLD' : ''}</span>`).join('') +
+        `</div></div>`;
+    }
+    blWrap.innerHTML = html;
   } else {
-    rc.classList.add('hidden');
+    blWrap.classList.add('hidden');
+  }
+
+  // Quota Pools
+  const quotas = d.quotas || [];
+  document.getElementById('quotaStatus').textContent = d.quota_status || 'unavailable';
+  document.getElementById('quotaTbody').innerHTML = quotas.length ? quotas.map(q => {
+    const p = Math.max(0, Math.min(100, Number(q.effective_percent_remaining || 0)));
+    return `<tr>
+      <td class="cell-primary mono">${esc(q.provider)}/${esc(q.scope)}</td>
+      <td class="mono">${p}%</td>
+      <td><div class="bar inline"><div class="bar-fill ${barTone(p, false)}" style="width:${p}%"></div></div></td>
+      <td class="muted">${esc(q.runway || '—')}</td>
+      <td class="mono">${fmtSec(q.usable_runway_seconds)}</td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="5" class="empty-row">No quota pools (${esc(d.quota_status || 'unavailable')})</td></tr>`;
+
+  document.getElementById('quotaCards').innerHTML = quotas.length ? quotas.map(q => {
+    const p = Math.max(0, Math.min(100, Number(q.effective_percent_remaining || 0)));
+    return `<div class="m-card">
+      <div class="m-card-top">
+        <span class="m-card-id mono">${esc(q.provider)}/${esc(q.scope)}</span>
+        <span class="mono" style="font-weight:600">${p}%</span>
+      </div>
+      <div class="bar"><div class="bar-fill ${barTone(p, false)}" style="width:${p}%"></div></div>
+      <div class="m-meta-row">
+        <span>${esc(q.runway || '—')}</span>
+        <span class="mono">usable ${fmtSec(q.usable_runway_seconds)}</span>
+      </div>
+    </div>`;
+  }).join('') : `<div class="empty-row">No quota pools (${esc(d.quota_status || 'unavailable')})</div>`;
+
+  const qNotes = document.getElementById('quotaNotes');
+  const att = d.quota_attention || [];
+  if (att.length) {
+    qNotes.classList.remove('hidden');
+    qNotes.textContent = att.map(n => `${n.provider}/${n.scope}: ${n.kind} (${n.detail})`).join(' · ');
+  } else {
+    qNotes.classList.add('hidden');
+  }
+
+  // Local Services & Hardware
+  const dockerBlock = d.docker && d.docker.status === 'ok'
+    ? (d.docker.containers && d.docker.containers.length
+      ? d.docker.containers.map(c => `<div class="infra-row"><div class="infra-row-main"><strong>${esc(c.name)}</strong> <span class="muted">${esc(c.status)}</span></div><span class="mono muted" style="font-size:11.5px">${esc(c.ports || '')}</span></div>`).join('')
+      : `<div class="muted" style="font-size:12.5px">0 running containers</div>`)
+    : `<div class="muted" style="font-size:12.5px">Docker unavailable</div>`;
+
+  const gpuBlock = gpuOk
+    ? `<div class="infra-row" style="flex-direction:column;align-items:stretch;gap:6px">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+          <strong>${esc(d.gpu.name)}</strong>
+          <span class="mono" style="color:${d.gpu.temp_c >= 80 ? 'var(--err)' : 'var(--ok)'}">${esc(d.gpu.temp_c_str)} °C</span>
+        </div>
+        <div class="bar"><div class="bar-fill ${barTone(Number(d.gpu.mem_pct || 0), true)}" style="width:${Math.max(0, Math.min(100, Number(d.gpu.mem_pct || 0)))}%"></div></div>
+        <div class="mono muted" style="font-size:11.5px">VRAM ${d.gpu.mem_used_mb} / ${d.gpu.mem_total_mb} MB (${d.gpu.mem_pct}%)</div>
+      </div>`
+    : `<div class="muted" style="font-size:12.5px">GPU unavailable</div>`;
+
+  const llm = d.llm || {};
+  const llmPid = !llm.pid_file_exists ? 'no pidfile' : (llm.pid_alive ? `pid ${llm.pid} alive` : `pid ${llm.pid} dead`);
+  const llmBlock = `<div class="infra-row">
+      <div class="infra-row-main mono" style="font-size:12px">${esc(llm.health_url || 'http://127.0.0.1:8088/health')}<div class="muted">${esc(llmPid)} · ${Number(llm.health_latency_ms || 0)}ms</div></div>
+      ${badge(llm.health_status || 'down')}
+    </div>` + (llm.temp_guard_last_line ? `<div class="mono muted" style="font-size:11.5px;overflow-wrap:anywhere">temp-log: ${esc(llm.temp_guard_last_line)}</div>` : '');
+
+  document.getElementById('infraBox').innerHTML =
+    `<div class="infra-block"><div class="infra-head"><span>GPU</span><span class="mono">${esc((d.gpu && d.gpu.status) || 'unavailable')}</span></div>${gpuBlock}</div>` +
+    `<div class="infra-block"><div class="infra-head"><span>Local LLM Bridge</span></div>${llmBlock}</div>` +
+    `<div class="infra-block"><div class="infra-head"><span>Docker</span><span class="mono">${esc((d.docker && d.docker.status) || 'unavailable')}</span></div>${dockerBlock}</div>`;
+
+  // Repos
+  const reposPanel = document.getElementById('reposPanel');
+  if (d.repos_enabled) {
+    reposPanel.classList.remove('hidden');
+    const repos = d.repos || [];
+    document.getElementById('repoCount').textContent = `${repos.length} repos`;
+    document.getElementById('repoTbody').innerHTML = repos.length ? repos.map(r => {
+      const st = r.status === 'dirty' ? `dirty (${r.dirty_files})` : r.status;
+      return `<tr><td class="cell-primary">${esc(r.name)}</td><td class="mono muted">${esc(r.branch || '—')}</td><td>${badge(r.status)}${r.dirty_files ? ` <span class="mono muted">(${r.dirty_files})</span>` : ''}</td><td class="muted">${esc(r.mode || '—')}</td></tr>`;
+    }).join('') : `<tr><td colspan="4" class="empty-row">No repos registered</td></tr>`;
+    document.getElementById('repoCards').innerHTML = repos.length ? repos.map(r =>
+      `<div class="m-card"><div class="m-card-top"><span class="m-card-id">${esc(r.name)}</span>${badge(r.status)}</div><div class="m-meta-row mono"><span>${esc(r.branch || '—')}</span><span>${r.dirty_files ? `${r.dirty_files} dirty` : esc(r.mode || '—')}</span></div></div>`
+    ).join('') : `<div class="empty-row">No repos registered</div>`;
+  } else {
+    reposPanel.classList.add('hidden');
   }
 }
+
 async function load(force) {
   try {
     const q = new URLSearchParams();
@@ -237,13 +1288,14 @@ async function load(force) {
     if (force) q.set('force', '1');
     const qs = q.toString() ? '?' + q.toString() : '';
     const r = await fetch('/api/snapshot' + qs, { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     render(await r.json());
   } catch (e) {
-    document.getElementById('dot').style.background = '#ef4444';
-    document.getElementById('meta').textContent = 'disconnected';
+    document.getElementById('liveDot').classList.add('err');
+    document.getElementById('liveAge').textContent = 'disconnected';
   }
 }
-load();
+load(false);
 setInterval(() => load(false), 2500);
 </script>
 </body>
@@ -292,13 +1344,16 @@ priv fn handle_http_client(
     }
     let raw = std.text.from_utf8_lossy(req_buf.view_of())
     let req = parse_http_request(raw)
+    let is_head = req.method == "HEAD"
 
-    let resp = if req.method != "GET" && req.method != "HEAD" {
-        build_http_response(405, "Method Not Allowed", "application/json; charset=utf-8", "{\"error\":\"read-only server; only GET allowed\"}")
+    let resp = if req.method != "GET" && !is_head {
+        build_http_response(405, "Method Not Allowed", "application/json; charset=utf-8", "{\"error\":\"read-only server; only GET/HEAD allowed\"}", false)
     } else if req.path == "/" || req.path == "/index.html" {
-        build_http_response(200, "OK", "text/html; charset=utf-8", html_page)
+        build_http_response(200, "OK", "text/html; charset=utf-8", html_page, is_head)
+    } else if req.path == "/favicon.ico" {
+        build_http_response(204, "No Content", "image/x-icon", "", true)
     } else if req.path == "/health" {
-        build_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"service\":\"fm-pulse\",\"read_only\":true}")
+        build_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"service\":\"fm-pulse\",\"version\":\"0.2.0\",\"read_only\":true}", is_head)
     } else if req.path == "/api/snapshot" {
         let want_repos = req.query.contains("repos=1")
         let force = req.query.contains("force=1")
@@ -315,25 +1370,30 @@ priv fn handle_http_client(
             collector.cached_snapshot.clone()
         }
         let body = std.json.encode(snap)
-        build_http_response(200, "OK", "application/json; charset=utf-8", body)
+        build_http_response(200, "OK", "application/json; charset=utf-8", body, is_head)
     } else {
-        build_http_response(404, "Not Found", "application/json; charset=utf-8", "{\"error\":\"not found\"}")
+        build_http_response(404, "Not Found", "application/json; charset=utf-8", "{\"error\":\"not found\"}", is_head)
     }
 
     let _ = (try { std.sys.Net.send(client, resp.view_of())? }).is_ok()
 }
 
 pub fn run_web(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
-    // Strictly bind 127.0.0.1 only (never 0.0.0.0)
+    let bind_ip = try { std.sys.Ipv4Addr.parse(cfg.host)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fm-pulse web: invalid bind host: ${cfg.host}")
+            return 2u8
+        }
+    }
     let bind_addr = std.sys.SocketAddr.V4 {
-        ip: std.sys.Ipv4Addr.LOCALHOST,
+        ip: bind_ip,
         port: cfg.port,
     }
     let listener_res = try { std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true })? }
     let listener = match move listener_res {
         .Ok(fd) => move fd
         .Err(e) => {
-            std.sys.Stdio.eprintln("fm-pulse web: failed to bind 127.0.0.1:${cfg.port}: ${e.kind.message()}")
+            std.sys.Stdio.eprintln("fm-pulse web: failed to bind ${cfg.host}:${cfg.port}: ${e.kind.message()}")
             return 1u8
         }
     }
@@ -371,13 +1431,16 @@ pub fn run_web(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
         }).is_ok()
     }
 
+    let net_urls = discover_network_urls(cfg.host, cfg.port)
     let collector = Collector.new(cfg.home, CollectOptions { fast_mode: cfg.fast, include_repos: cfg.repos })
+    collector.network = net_urls.clone()
     // Prime initial snapshot before announcing ready
     let _ = collector.refresh(true, 8_000_000_000)
     let html_page = web_dashboard_html()
 
+    let banner = format_web_startup_banner(net_urls)
     let _ = (try {
-        std.sys.Stdio.write_out(std.bytes.of_str("fm-pulse web listening on http://127.0.0.1:${cfg.port} (read-only, home=${cfg.home})\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str(banner))?
     }).is_ok()
 
     let events: Vec<std.sys.PollEvent> = []
@@ -392,7 +1455,6 @@ pub fn run_web(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
                         quit = true
                     }
                 } else if ev.token.raw == 1 && ev.readable {
-                    // Drain pending connections
                     while true {
                         let c_res = try { std.sys.Net.accept_nonblocking(listener)? }
                         match move c_res {

@@ -37,7 +37,7 @@ pub fn main() -> u8 {
                 if (try { std.sys.Stdio.write_out(std.bytes.of_str(usage_text()))? }).is_ok() { 0u8 } else { 1u8 }
             }
             .Version => {
-                if (try { std.sys.Stdio.write_out(std.bytes.of_str("fm-pulse 0.1.0\n"))? }).is_ok() { 0u8 } else { 1u8 }
+                if (try { std.sys.Stdio.write_out(std.bytes.of_str("fm-pulse 0.2.0\n"))? }).is_ok() { 0u8 } else { 1u8 }
             }
             .Cli => {
                 let collector = Collector.new(cfg.home, CollectOptions { fast_mode: cfg.fast, include_repos: cfg.repos })

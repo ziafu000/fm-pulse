@@ -26,6 +26,7 @@ pub struct CliConfig {
     pub no_color: bool = false,
     pub fast: bool = false,
     pub repos: bool = false,
+    pub host: str = "0.0.0.0",
     pub port: u16 = 4747u16,
 }
 
@@ -107,6 +108,15 @@ pub fn parse_args(args: Vec<str>, env: EnvDefaults) -> CliConfig fails { ArgErro
                 fail ArgError { message: "--home directory path cannot be empty" }
             }
             cfg.home = val
+        } else if a == "--host" {
+            if i + 1 >= args.len() {
+                fail ArgError { message: "--host requires an IPv4 address (e.g. 0.0.0.0 or 127.0.0.1)" }
+            }
+            i += 1
+            cfg.host = parse_host_str(args[i])?
+        } else if a.starts_with("--host=") {
+            let val = a[7..a.len()].trim()
+            cfg.host = parse_host_str(val)?
         } else if a == "--port" {
             if i + 1 >= args.len() {
                 fail ArgError { message: "--port requires a port number (1-65535)" }
@@ -124,6 +134,20 @@ pub fn parse_args(args: Vec<str>, env: EnvDefaults) -> CliConfig fails { ArgErro
     cfg
 }
 
+priv fn parse_host_str(raw: str) -> str fails { ArgError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ArgError { message: "--host address cannot be empty" }
+    }
+    if trimmed == "localhost" {
+        return "127.0.0.1"
+    }
+    let _ = try { std.sys.Ipv4Addr.parse(trimmed)? } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid --host IPv4 address: $raw" }
+    }
+    trimmed
+}
+
 priv fn parse_port_str(raw: str) -> u16 fails { ArgError } {
     let trimmed = raw.trim()
     let parsed = try { std.num.parse_u64(trimmed)? } catch {
@@ -136,18 +160,19 @@ priv fn parse_port_str(raw: str) -> u16 fails { ArgError } {
 }
 
 pub fn usage_text() -> str {
-    let s = "fm-pulse v0.1.0 - Read-only Firstmate Fleet & Local Ops Radar\n\n"
+    let s = "fm-pulse v0.2.0 - Read-only Firstmate Fleet & Local Ops Radar\n\n"
     s.push("USAGE:\n")
-    s.push("  fm-pulse [OPTIONS]                 Print terminal snapshot (or JSON with --json)\n")
-    s.push("  fm-pulse tui | watch [OPTIONS]     Launch interactive full-screen TUI dashboard\n")
-    s.push("  fm-pulse web [--port N] [OPTIONS]  Serve localhost-only Web GUI on 127.0.0.1:<port>\n\n")
+    s.push("  fm-pulse [OPTIONS]                             Print terminal snapshot (or JSON with --json)\n")
+    s.push("  fm-pulse tui | watch [OPTIONS]                 Launch interactive full-screen TUI dashboard\n")
+    s.push("  fm-pulse web [--host IP] [--port N] [OPTIONS]  Serve read-only Web GUI (default 0.0.0.0:4747)\n\n")
     s.push("OPTIONS:\n")
     s.push("  --home <DIR>   Firstmate home directory (default: $$FM_HOME > $$HOME/ai/firstmate > cwd)\n")
     s.push("  --json         Emit clean JSON snapshot (CLI mode)\n")
     s.push("  --no-color     Disable ANSI colors (also respects NO_COLOR)\n")
     s.push("  --fast         Skip quota-axi query for instant CLI snapshot\n")
     s.push("  --repos        Include git clean/dirty health for registered projects\n")
-    s.push("  --port <PORT>  Localhost HTTP port for web mode (default: 4747, binds 127.0.0.1 only)\n")
+    s.push("  --host <IP>    IPv4 bind address for web mode (default: 0.0.0.0; use 127.0.0.1 for localhost-only)\n")
+    s.push("  --port <PORT>  HTTP port for web mode (default: 4747)\n")
     s.push("  -h, --help     Show this help message\n")
     s.push("  -v, --version  Show version\n\n")
     s.push("ENVIRONMENT:\n")

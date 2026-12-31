@@ -387,9 +387,258 @@ test "http request parsing and response building" {
     assert r2.method == "POST"
     assert r2.path == "/api/snapshot"
 
-    let resp = build_http_response(200, "OK", "application/json", "{\"ok\":true}")
+    let resp = build_http_response(200, "OK", "application/json", "{\"ok\":true}", false)
     let txt = resp.to_str()?
     assert txt.starts_with("HTTP/1.1 200 OK\r\n")
     assert txt.contains("Content-Length: 11\r\n")
     assert txt.ends_with("{\"ok\":true}")
+
+    let head_resp = build_http_response(200, "OK", "application/json", "{\"ok\":true}", true)
+    let head_txt = head_resp.to_str()?
+    assert head_txt.contains("Content-Length: 11\r\n")
+    assert head_txt.ends_with("\r\n\r\n")
+}
+
+test "parse_args --host flag defaults, normalization, and validation" {
+    let c_def = parse_args(["web"], EnvDefaults {})?
+    assert c_def.mode == .Web
+    assert c_def.host == "0.0.0.0"
+    assert c_def.port == 4747u16
+
+    let c_loc = parse_args(["web", "--host", "127.0.0.1", "--port", "4752"], EnvDefaults {})?
+    assert c_loc.host == "127.0.0.1"
+    assert c_loc.port == 4752u16
+
+    let c_eq = parse_args(["web", "--host=localhost"], EnvDefaults {})?
+    assert c_eq.host == "127.0.0.1"
+
+    let c_lan = parse_args(["web", "--host=192.168.1.25"], EnvDefaults {})?
+    assert c_lan.host == "192.168.1.25"
+
+    let bad1 = try { parse_args(["web", "--host"], EnvDefaults {})? }
+    assert bad1.is_err()
+
+    let bad2 = try { parse_args(["web", "--host", "not-an-ip"], EnvDefaults {})? }
+    assert bad2.is_err()
+
+    let bad3 = try { parse_args(["web", "--host="], EnvDefaults {})? }
+    assert bad3.is_err()
+}
+
+test "network IPv4 LAN and Tailscale parsing skips virtual docker and loopback interfaces" {
+    let sample = """
+1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 192.168.1.42/24 brd 192.168.1.255 scope global eth0\\       valid_lft forever preferred_lft forever
+3: tailscale0    inet 100.64.10.20/32 scope global tailscale0\\       valid_lft forever preferred_lft forever
+4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever
+44: br-a1b2c3d4e5f6    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-a1b2c3d4e5f6\\       valid_lft forever preferred_lft forever
+52: veth9a1b2c@if51    inet 172.19.0.2/16 scope global veth9a1b2c\\       valid_lft forever preferred_lft forever
+53: wlan0    inet 10.0.1.42/24 brd 10.0.1.255 scope global wlan0\\       valid_lft forever preferred_lft forever
+"""
+    let (lan, ts) = parse_ip_addr_global(sample)
+    assert lan.len() == 2
+    assert lan[0] == "192.168.1.42"
+    assert lan[1] == "10.0.1.42"
+    assert ts == "100.64.10.20"
+
+    assert is_virtual_iface("lo")
+    assert is_virtual_iface("docker0")
+    assert is_virtual_iface("br-a1b2c3d4e5f6")
+    assert is_virtual_iface("veth1234")
+    assert !is_virtual_iface("eth0")
+    assert !is_virtual_iface("wlan0")
+
+    assert is_rfc1918_ipv4("192.168.1.1")
+    assert is_rfc1918_ipv4("10.0.0.5")
+    assert is_rfc1918_ipv4("172.16.0.1")
+    assert !is_rfc1918_ipv4("172.32.0.1")
+    assert !is_rfc1918_ipv4("100.64.10.20")
+    assert is_tailscale_cgnat("100.64.10.20")
+    assert !is_tailscale_cgnat("100.63.0.1")
+
+    let (hlan, hts) = parse_hostname_i("192.168.1.10 100.88.1.2 127.0.0.1 8.8.8.8\n")
+    assert hlan.len() == 1
+    assert hlan[0] == "192.168.1.10"
+    assert hts == "100.88.1.2"
+
+    let banner_all = format_web_startup_banner(NetworkUrls {
+        bind_host: "0.0.0.0",
+        local: "http://127.0.0.1:4747",
+        lan: ["http://192.168.1.10:4747"],
+        tailscale: "http://100.88.1.2:4747",
+    })
+    assert banner_all.contains("fm-pulse web v0.2.0 (read-only)")
+    assert banner_all.contains("Local:     http://127.0.0.1:4747")
+    assert banner_all.contains("LAN:       http://192.168.1.10:4747")
+    assert banner_all.contains("Tailscale: http://100.88.1.2:4747")
+
+    let banner_loc = format_web_startup_banner(NetworkUrls {
+        bind_host: "127.0.0.1",
+        local: "http://127.0.0.1:4747",
+    })
+    assert banner_loc.contains("localhost-only")
+    assert banner_loc.contains("Local:     http://127.0.0.1:4747")
+    assert !banner_loc.contains("LAN:")
+    assert !banner_loc.contains("Tailscale:")
+}
+
+priv fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 27u8 && i + 1 < s.len() && s.byte(i + 1) == 91u8 {
+            i += 2
+            while i < s.len() {
+                let cb = s.byte(i)
+                i += 1
+                if cb >= 64u8 && cb <= 126u8 {
+                    break
+                }
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "tui rendering at 80x24 and 140x40 clips cleanly, uses unicode bars, and handles 1/2/3 keys" {
+    let snap = Snapshot {
+        home: "/fm",
+        refreshed_at_epoch: 3000,
+        refreshed_at_iso: "2027-01-01T00:00:00Z",
+        summary: Summary {
+            working: 2,
+            idle_done: 1,
+            paused: 0,
+            blocked_dead_orphan: 0,
+            open_decisions: 0,
+            open_pr_watch: 1,
+            secondmate_count: 2,
+            task_count: 1,
+            ram_used_mb: 5400,
+            ram_total_mb: 16000,
+            ram_pct: 34,
+        },
+        secondmates: [
+            SecondmateInfo {
+                id: "alpha-ops",
+                status: "working",
+                harness: "agy",
+                model: "gemini-4-neon-medium",
+                window: "default:w1:p1",
+                unread_inbox: 1,
+                active_child_count: 1,
+                active_child_names: ["ship-ui-v02"],
+                latest_status_age: "2m",
+                latest_status_line: "Implementing responsive layout and TUI narrow-terminal width adaptation across all views",
+                status_tail: [
+                    "working [at=2900]: Implementing responsive layout and TUI narrow-terminal width adaptation across all views with word-wrapped detail lines so nothing gets cut off mid-sentence",
+                ],
+                home: "/homes/alpha",
+                projects: "fm-pulse",
+            },
+            SecondmateInfo {
+                id: "beta-docs",
+                status: "idle",
+                harness: "agy",
+                model: "gemini-4",
+                latest_status_age: "14m",
+                latest_status_line: "Standing by for next task",
+            },
+        ],
+        tasks: [
+            TaskInfo {
+                id: "ship-ui-v02",
+                owner_home: "alpha-ops",
+                project: "fm-pulse",
+                kind: "ship",
+                mode: "direct-PR",
+                status: "working",
+                pr_url: "https://github.com/org/fm-pulse/pull/2",
+                latest_status_age: "1m",
+                latest_status_line: "Running visual checks",
+                status_tail: ["working [at=2950]: Running visual checks on desktop and mobile viewports"],
+            },
+        ],
+        quotas: [
+            QuotaPool {
+                provider: "agy",
+                scope: "gemini",
+                effective_percent_remaining: 72,
+                runway: "healthy",
+                usable_runway_seconds: 86400,
+                resets_at: "2027-01-02T00:00:00Z",
+            },
+        ],
+        gpu: GpuInfo {
+            status: "ok",
+            name: "RTX 3050",
+            temp_c: 54,
+            temp_c_str: "54",
+            mem_used_mb: 1200,
+            mem_total_mb: 4096,
+            mem_pct: 29,
+        },
+    }
+
+    let st = TuiState {}
+    // Test direct 1/2/3 key switching
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("2")) == .Redraw
+    assert st.focus == 1
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("3")) == .Redraw
+    assert st.focus == 2
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("1")) == .Redraw
+    assert st.focus == 0
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("j")) == .Redraw
+    assert st.selected_sm == 1
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("k")) == .Redraw
+    assert st.selected_sm == 0
+    assert apply_tui_key(mut st, snap, std.bytes.of_str("q")) == .Quit
+
+    // Render 80x24 and 140x40 frames across all 3 tabs
+    for focus in 0..3 {
+        st.focus = focus
+        let f80 = render_tui_frame(snap, st, 80, 24, true).to_str()?
+        assert !f80.contains("\x1b[7m")
+        assert !f80.contains("\x1b[1;44;37m")
+        assert f80.contains("╭")
+        assert f80.contains("╰")
+        assert f80.contains("█")
+        for raw_line in f80.split("\r\n") {
+            let plain = strip_ansi(raw_line)
+            assert std.text.str_width(plain) <= 80
+        }
+
+        let f140 = render_tui_frame(snap, st, 140, 40, true).to_str()?
+        assert !f140.contains("\x1b[7m")
+        assert !f140.contains("\x1b[1;44;37m")
+        for raw_line in f140.split("\r\n") {
+            let plain = strip_ansi(raw_line)
+            assert std.text.str_width(plain) <= 140
+        }
+    }
+
+    // Verify word wrapping splits long status lines cleanly
+    let wrapped = wrap_text("Implementing responsive layout and TUI narrow-terminal width adaptation across all views", 36)
+    assert wrapped.len() >= 3
+    for wl in wrapped {
+        assert std.text.str_width(wl) <= 36
+    }
+}
+
+test "web_dashboard_html uses studio-grade palette, theme toggle, and mobile cards without AI-slop" {
+    let html = web_dashboard_html()
+    assert html.contains("v0.2.0")
+    assert html.contains("#0b0c0e")
+    assert html.contains("data-theme=\"light\"")
+    assert html.contains("localStorage")
+    assert html.contains("mobile-cards")
+    assert html.contains("drawerBackdrop")
+    assert !html.contains("#090d14")
+    assert !html.contains("box-shadow:0 0 8px")
+    assert !html.contains("box-shadow: 0 0 8px")
+    assert !html.contains("fm-pulse //")
 }

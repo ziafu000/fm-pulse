@@ -1,8 +1,8 @@
-# fm-pulse
+# fm-pulse (v0.2.0)
 
-Ultra-lightweight, **100% read-only** Fleet & Local Ops Radar for Firstmate, written in pure standard-library **Blood `0.0.28`** (zero external dependencies, single native binary `< 1 MB`).
+Ultra-lightweight, **100% read-only** Fleet & Local Ops Radar for Firstmate, written in pure standard-library **Blood `0.0.28`** (zero external dependencies, single native binary `< 1.5 MB`).
 
-> **Tiếng Việt (Tóm tắt nhanh):** `fm-pulse` là công cụ radar giám sát đội agent Firstmate và hạ tầng máy cục bộ **100% chỉ đọc (read-only)**, biên dịch ra **1 file nhị phân gốc `< 1 MB`** bằng ngôn ngữ Blood `0.0.28` (không phụ thuộc Node hay thư viện ngoài). Hỗ trợ 3 chế độ trong cùng 1 binary: **CLI snapshot / JSON**, **TUI tương tác toàn màn hình**, và **Web GUI chỉ mở trên `127.0.0.1`**.
+> **Tiếng Việt (Tóm tắt nhanh):** `fm-pulse` là công cụ radar giám sát đội agent Firstmate và hạ tầng máy cục bộ **100% chỉ đọc (read-only)**, biên dịch ra **1 file nhị phân gốc `< 1.5 MB`** bằng ngôn ngữ Blood `0.0.28` (không phụ thuộc Node hay thư viện ngoài). Hỗ trợ 3 chế độ trong cùng 1 binary: **CLI snapshot / JSON**, **TUI tương tác toàn màn hình**, và **Web GUI responsive (Desktop + Mobile, hỗ trợ LAN / Tailscale hoặc `--host 127.0.0.1`)**.
 
 ---
 
@@ -41,9 +41,11 @@ BLOOD_CC=clang blood build --release -o ~/.local/bin/fm-pulse
 ./fm-pulse tui
 # (alias: ./fm-pulse watch)
 
-# Localhost-only Web GUI (binds 127.0.0.1 only) / Giao diện Web cục bộ
+# Web GUI (binds 0.0.0.0 by default; prints Local, LAN & Tailscale URLs)
 ./fm-pulse web --port 4747
-# Open http://127.0.0.1:4747 in your browser
+
+# Localhost-only Web GUI / Giao diện Web chỉ mở trên localhost
+./fm-pulse web --host 127.0.0.1 --port 4747
 ```
 
 ---
@@ -75,7 +77,8 @@ BLOOD_CC=clang blood build --release -o ~/.local/bin/fm-pulse
 | `--no-color` | Disable ANSI colors (also respects `NO_COLOR`) |
 | `--fast` | Skip `quota-axi` query for instant snapshots |
 | `--repos` | Include clean/dirty git health for projects in `data/projects.md` |
-| `--port <PORT>` | HTTP port for `web` mode (default: `4747`; always binds `127.0.0.1` only) |
+| `--host <IP>` | IPv4 bind address for `web` mode (default: `0.0.0.0`; pass `127.0.0.1` for localhost-only) |
+| `--port <PORT>` | HTTP port for `web` mode (default: `4747`) |
 | `-h, --help` | Print usage help |
 | `-v, --version` | Print version |
 
@@ -95,8 +98,9 @@ Tiered polling cadence: local files `2s`, Docker/GPU/LLM `5s`, `quota-axi` `60s`
 
 | Key | Action |
 |---|---|
-| `↑` / `↓` or `j` / `k` | Select secondmate or task to inspect status tail |
-| `Tab` / `Shift-Tab` | Switch focus panel (`Secondmates` / `Ships & Backlog` / `Quota & Infra`) |
+| `1` / `2` / `3` | Jump directly to `Secondmates`, `Ships & Backlog`, or `Quota & Infra` |
+| `↑` / `↓` or `j` / `k` | Select secondmate or task to inspect word-wrapped status tail |
+| `Tab` / `Shift-Tab` | Cycle focus panel (`Secondmates` / `Ships & Backlog` / `Quota & Infra`) |
 | `Enter` | Expand or collapse the detail / status-tail pane |
 | `r` | Trigger immediate full refresh across all tiers |
 | `p` | Toggle Repo Health collection |
@@ -104,16 +108,18 @@ Tiered polling cadence: local files `2s`, Docker/GPU/LLM `5s`, `quota-axi` `60s`
 
 ---
 
-## Localhost Web GUI
+## Web GUI (Desktop & Mobile)
 
 ```bash
 fm-pulse web --port 4747
+# Or localhost-only:
+fm-pulse web --host 127.0.0.1 --port 4747
 ```
 
-- Binds **strictly** to `127.0.0.1:<port>` (never `0.0.0.0`).
-- `GET /` serves an embedded zero-dependency dark Command Center UI (auto-refreshes every 2.5s).
+- Binds `0.0.0.0:<port>` by default so LAN and Tailscale clients (e.g. phones/tablets) can connect immediately, and dynamically prints reachable `Local`, `LAN`, and `Tailscale` URLs on startup (skipping virtual Docker bridge interfaces). Pass `--host 127.0.0.1` for strict localhost-only mode.
+- `GET /` serves an embedded zero-dependency responsive Web UI with Dark & Light themes (persisted in `localStorage`), Desktop tables + Mobile stacked cards, and a slide-over detail drawer (auto-refreshes every 2.5s).
 - `GET /api/snapshot` (`?repos=1`, `?force=1`) serves live JSON from the tiered cache.
-- `GET /health` returns `{"ok":true,"service":"fm-pulse","read_only":true}`.
+- `GET /health` returns `{"ok":true,"service":"fm-pulse","version":"0.2.0","read_only":true}`.
 - Non-`GET`/`HEAD` requests return `405 Method Not Allowed`.
 
 ---

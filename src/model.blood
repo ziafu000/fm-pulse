@@ -163,11 +163,20 @@ pub struct RepoHealth {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct NetworkUrls {
+    pub bind_host: str = "",
+    pub local: str = "",
+    pub lan: Vec<str> = [],
+    pub tailscale: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct Snapshot {
-    pub version: str = "0.1.0",
+    pub version: str = "0.2.0",
     pub home: str = "",
     pub refreshed_at_epoch: i64 = 0,
     pub refreshed_at_iso: str = "",
+    pub network: NetworkUrls = NetworkUrls {},
     pub summary: Summary = Summary {},
     pub alerts: Vec<Alert> = [],
     pub secondmates: Vec<SecondmateInfo> = [],
