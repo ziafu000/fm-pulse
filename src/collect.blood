@@ -28,6 +28,7 @@ pub struct Collector {
     pub quotas: Vec<QuotaPool> = [],
     pub quota_attention: Vec<QuotaAttention> = [],
     pub repos: Vec<RepoHealth> = [],
+    pub network: NetworkUrls = NetworkUrls {},
     pub cached_snapshot: Snapshot = Snapshot {},
 }
 
@@ -826,6 +827,7 @@ pub fn Collector.refresh(mut c: Collector, force_all: bool, quota_timeout_ns: u6
         home: c.home.clone(),
         refreshed_at_epoch: now_epoch,
         refreshed_at_iso: now_iso,
+        network: c.network.clone(),
         summary: Summary {
             ram_used_mb: ram_used,
             ram_total_mb: ram_total,
@@ -849,4 +851,93 @@ pub fn Collector.refresh(mut c: Collector, force_all: bool, quota_timeout_ns: u6
     c.has_fast = true
     c.cached_snapshot = snap.clone()
     snap
+}
+
+pub fn discover_network_urls(bind_host: str, port: u16) -> NetworkUrls needs { std.sys.Process } {
+    let host = if bind_host.trim().is_empty() { "0.0.0.0" } else { bind_host.trim() }
+    if host == "127.0.0.1" || host == "localhost" {
+        return NetworkUrls {
+            bind_host: "127.0.0.1",
+            local: "http://127.0.0.1:${port}",
+            lan: [],
+            tailscale: "",
+        }
+    }
+    if host != "0.0.0.0" {
+        if is_tailscale_cgnat(host) {
+            return NetworkUrls {
+                bind_host: host.clone(),
+                local: "",
+                lan: [],
+                tailscale: "http://${host}:${port}",
+            }
+        }
+        return NetworkUrls {
+            bind_host: host.clone(),
+            local: "",
+            lan: ["http://${host}:${port}"],
+            tailscale: "",
+        }
+    }
+
+    let lan_ips: Vec<str> = []
+    let ts_ip = ""
+
+    let ip_res = run_cmd_capture("ip", ["-4", "-o", "addr", "show", "scope", "global"], "", 2_000_000_000)
+    let parsed_from_ip = false
+    if ip_res is .Some(out) && !out.timed_out {
+        match out.status {
+            .Code { code } if code == 0u8 => {
+                let (l, t) = parse_ip_addr_global(out.stdout)
+                lan_ips = move l
+                ts_ip = t
+                parsed_from_ip = true
+            }
+            _ => ()
+        }
+    }
+    if !parsed_from_ip {
+        let h_res = run_cmd_capture("hostname", ["-I"], "", 1_500_000_000)
+        if h_res is .Some(hout) && !hout.timed_out {
+            match hout.status {
+                .Code { code } if code == 0u8 => {
+                    let (l, t) = parse_hostname_i(hout.stdout)
+                    lan_ips = move l
+                    ts_ip = t
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if ts_ip.is_empty() {
+        let ts_res = run_cmd_capture("tailscale", ["ip", "-4"], "", 1_500_000_000)
+        if ts_res is .Some(tout) && !tout.timed_out {
+            match tout.status {
+                .Code { code } if code == 0u8 => {
+                    for raw_line in tout.stdout.lines() {
+                        let cand = strip_cr(raw_line).trim()
+                        if is_tailscale_cgnat(cand) {
+                            ts_ip = cand
+                            break
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let lan_urls: Vec<str> = []
+    for ip in lan_ips {
+        lan_urls.push("http://${ip}:${port}")
+    }
+    let ts_url = if !ts_ip.is_empty() { "http://${ts_ip}:${port}" } else { "" }
+
+    NetworkUrls {
+        bind_host: "0.0.0.0",
+        local: "http://127.0.0.1:${port}",
+        lan: move lan_urls,
+        tailscale: ts_url,
+    }
 }
