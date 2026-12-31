@@ -1,0 +1,399 @@
+namespace fm_pulse
+
+pub fn clean_term(s: str) -> str {
+    let cleaned = std.text.escape_term_hazards(s)
+    cleaned.replace("\n", " ").replace("\r", "").replace("\t", " ")
+}
+
+pub fn trunc_text(s: str, max_cols: u64) -> str {
+    let clean = clean_term(s)
+    if max_cols == 0 {
+        return ""
+    }
+    if std.text.str_width(clean) <= max_cols {
+        return clean
+    }
+    if max_cols <= 3 {
+        let cut = std.text.floor_char_boundary(clean, max_cols)
+        return clean[0..cut].clone()
+    }
+    let target = max_cols - 1
+    let idx: u64 = 0
+    let w: u64 = 0
+    while idx < clean.len() {
+        let d = std.text.decode_char(clean, idx)
+        let cw = std.text.char_width(std.text.scalar_char(idx, d.len, d.c, true))
+        let step_w = if cw == 0 { 1 } else { cw }
+        if w + step_w > target {
+            break
+        }
+        w += step_w
+        idx += d.len
+    }
+    let out = clean[0..idx].clone()
+    out.push("…")
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let t = trunc_text(s, width)
+    let w = std.text.str_width(t)
+    if w >= width {
+        return t
+    }
+    let out = t
+    for _ in 0..(width - w) {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn ansi(color: bool, code: str, text: str) -> str {
+    if !color {
+        return text.clone()
+    }
+    "\x1b[${code}m${text}\x1b[0m"
+}
+
+pub fn status_badge(status: str, color: bool) -> str {
+    let label = if status == "working" {
+        "WORKING"
+    } else if status == "idle" {
+        "IDLE"
+    } else if status == "done" {
+        "DONE"
+    } else if status == "paused" {
+        "PAUSED"
+    } else if status == "blocked" {
+        "BLOCKED"
+    } else if status == "dead" {
+        "DEAD"
+    } else if status == "unlaunched" {
+        "UNLAUNCHED"
+    } else if status == "orphan" {
+        "ORPHAN"
+    } else {
+        status.clone()
+    }
+    let code = if status == "working" {
+        "1;32"
+    } else if status == "idle" || status == "done" {
+        "36"
+    } else if status == "paused" || status == "unlaunched" {
+        "33"
+    } else if status == "blocked" || status == "dead" || status == "orphan" {
+        "1;31"
+    } else {
+        "90"
+    }
+    ansi(color, code, pad_right(label, 10))
+}
+
+priv fn quota_bar(pct: i64, width: u64, color: bool) -> str {
+    let clamped: u64 = if pct <= 0 {
+        0
+    } else if pct >= 100 {
+        100
+    } else {
+        pct.to_u64()
+    }
+    let filled = (clamped * width) / 100
+    let bar = ""
+    for i in 0..width {
+        if i < filled {
+            bar.push("#")
+        } else {
+            bar.push("-")
+        }
+    }
+    let code = if pct < 15 {
+        "1;31"
+    } else if pct < 40 {
+        "33"
+    } else {
+        "32"
+    }
+    ansi(color, code, "[${bar}]")
+}
+
+priv fn section_header(title: str, color: bool) -> str {
+    ansi(color, "1;36", "== ${title} ==")
+}
+
+pub fn render_cli_snapshot(snap: Snapshot, color: bool) -> str {
+    let out = ""
+
+    // 1. Top Telemetry Header
+    out.push(ansi(color, "1;37", "FM-PULSE v${snap.version}"))
+    out.push("  ")
+    out.push(ansi(color, "90", "home=${snap.home}  refreshed=${snap.refreshed_at_iso}"))
+    out.push("\n")
+
+    let s = snap.summary
+    out.push("  ")
+    out.push(ansi(color, "1;32", "working:${s.working}"))
+    out.push("  ")
+    out.push(ansi(color, "36", "idle/done:${s.idle_done}"))
+    out.push("  ")
+    out.push(ansi(color, "33", "paused:${s.paused}"))
+    out.push("  ")
+    let bad_col = if s.blocked_dead_orphan > 0 { "1;31" } else { "90" }
+    out.push(ansi(color, bad_col, "blocked/dead/orphan:${s.blocked_dead_orphan}"))
+    out.push("  ")
+    let dec_col = if s.open_decisions > 0 { "1;31" } else { "90" }
+    out.push(ansi(color, dec_col, "decisions:${s.open_decisions}"))
+    out.push("  ")
+    out.push(ansi(color, "35", "pr-watch:${s.open_pr_watch}"))
+    out.push("  ")
+    out.push(ansi(color, "37", "RAM:${s.ram_used_mb}/${s.ram_total_mb}MB (${s.ram_pct}%)"))
+    out.push("\n\n")
+
+    // 4. Alerts & Open Decisions Banner (prominent at top)
+    if !snap.alerts.is_empty() {
+        out.push(ansi(color, "1;31", "!! ALERTS & OPEN DECISIONS (${snap.alerts.len()}) !!"))
+        out.push("\n")
+        for al in snap.alerts {
+            let sev_col = if al.severity == "critical" { "1;31" } else { "1;33" }
+            let key_tag = if !al.key.is_empty() { " [key=${al.key}]" } else { "" }
+            out.push("  ")
+            out.push(ansi(color, sev_col, "[${al.kind}] ${al.source}${key_tag}: "))
+            out.push(trunc_text(al.message, 92))
+            out.push("\n")
+        }
+        out.push("\n")
+    } else {
+        out.push(ansi(color, "32", "OK: 0 active alerts / 0 open decisions"))
+        out.push("\n\n")
+    }
+
+    // 2. Dynamic Secondmates Table
+    out.push(section_header("Secondmates (${snap.secondmates.len()})", color))
+    out.push("\n")
+    if snap.secondmates.is_empty() {
+        out.push("  (none discovered)\n")
+    } else {
+        out.push(ansi(color, "90", "  ID              STATUS      HARNESS/MODEL               ENDPOINT       CHILDREN           INBOX  AGE    LATEST"))
+        out.push("\n")
+        for sm in snap.secondmates {
+            let hm = if !sm.harness.is_empty() && !sm.model.is_empty() {
+                "${sm.harness}/${sm.model}"
+            } else if !sm.harness.is_empty() {
+                sm.harness.clone()
+            } else if !sm.model.is_empty() {
+                sm.model.clone()
+            } else {
+                "-"
+            }
+            let children_txt = if sm.active_child_count > 0 {
+                let names = std.text.join(sm.active_child_names, ",")
+                "${sm.active_child_count} (${names})"
+            } else if sm.total_child_count > 0 {
+                "0/${sm.total_child_count}"
+            } else {
+                "0"
+            }
+            let inbox_txt = "${sm.unread_inbox}"
+            let latest = if !sm.latest_status_line.is_empty() {
+                sm.latest_status_line.clone()
+            } else if sm.status == "unlaunched" {
+                "(no state/${sm.id}.meta)"
+            } else if sm.status == "orphan" {
+                "(orphan home=${sm.home})"
+            } else {
+                "-"
+            }
+            out.push("  ")
+            out.push(pad_right(sm.id, 15))
+            out.push(" ")
+            out.push(status_badge(sm.status, color))
+            out.push("  ")
+            out.push(pad_right(hm, 26))
+            out.push("  ")
+            out.push(pad_right(if sm.window.is_empty() { "-" } else { sm.window }, 13))
+            out.push("  ")
+            out.push(pad_right(children_txt, 17))
+            out.push("  ")
+            out.push(pad_right(inbox_txt, 5))
+            out.push("  ")
+            out.push(pad_right(sm.latest_status_age, 5))
+            out.push("  ")
+            out.push(trunc_text(latest, 48))
+            out.push("\n")
+        }
+    }
+    out.push("\n")
+
+    // 3. Active Ships, Scouts & Open PRs + Backlog
+    out.push(section_header("Active Ships, Scouts & Open PRs (${snap.tasks.len()})", color))
+    out.push("\n")
+    if snap.tasks.is_empty() {
+        out.push("  (no active ships or scouts)\n")
+    } else {
+        out.push(ansi(color, "90", "  ID                         OWNER        PROJECT          KIND    MODE/YOLO            STATUS      AGE    PR / LATEST"))
+        out.push("\n")
+        for t in snap.tasks {
+            let my = if !t.mode.is_empty() && !t.yolo.is_empty() {
+                "${t.mode} yolo=${t.yolo}"
+            } else if !t.mode.is_empty() {
+                t.mode.clone()
+            } else {
+                "-"
+            }
+            let detail = if !t.pr_url.is_empty() {
+                t.pr_url.clone()
+            } else if !t.latest_status_line.is_empty() {
+                t.latest_status_line.clone()
+            } else {
+                "-"
+            }
+            out.push("  ")
+            out.push(pad_right(t.id, 26))
+            out.push(" ")
+            out.push(pad_right(t.owner_home, 11))
+            out.push("  ")
+            out.push(pad_right(if t.project.is_empty() { "-" } else { t.project }, 15))
+            out.push("  ")
+            out.push(pad_right(t.kind, 6))
+            out.push("  ")
+            out.push(pad_right(my, 19))
+            out.push("  ")
+            out.push(status_badge(t.status, color))
+            out.push("  ")
+            out.push(pad_right(t.latest_status_age, 5))
+            out.push("  ")
+            out.push(trunc_text(detail, 54))
+            out.push("\n")
+        }
+    }
+    if !snap.backlog_in_flight.is_empty() || !snap.backlog_queued.is_empty() {
+        out.push("  ")
+        out.push(ansi(color, "1;37", "Backlog:"))
+        out.push(" in-flight=${snap.backlog_in_flight.len()}  queued=${snap.backlog_queued.len()}\n")
+        for b in snap.backlog_in_flight {
+            let repo_tag = if !b.repo.is_empty() { " (${b.repo})" } else { "" }
+            out.push("    [in-flight/${b.owner_home}] ${b.id}${repo_tag} - ")
+            out.push(trunc_text(b.summary, 70))
+            out.push("\n")
+        }
+        for b in snap.backlog_queued {
+            let repo_tag = if !b.repo.is_empty() { " (${b.repo})" } else { "" }
+            let hold_tag = if b.hold { " [HOLD]" } else { "" }
+            out.push("    [queued/${b.owner_home}] ${b.id}${repo_tag}${hold_tag} - ")
+            out.push(trunc_text(b.summary, 66))
+            out.push("\n")
+        }
+    }
+    out.push("\n")
+
+    // 5. AI Quota Pools
+    out.push(section_header("AI Quota Pools (${snap.quota_status})", color))
+    out.push("\n")
+    if snap.quota_status == "skipped" {
+        out.push("  (skipped via --fast)\n")
+    } else if snap.quotas.is_empty() {
+        out.push("  (no quota pools reported; status=${snap.quota_status})\n")
+    } else {
+        out.push(ansi(color, "90", "  PROVIDER/SCOPE        REM%  BAR             PRIORITY  RUNWAY                USABLE  RESETS AT"))
+        out.push("\n")
+        for q in snap.quotas {
+            let ps = "${q.provider}/${q.scope}"
+            let pct_s = "${q.effective_percent_remaining}%"
+            let usable = format_runway_seconds(q.usable_runway_seconds)
+            out.push("  ")
+            out.push(pad_right(ps, 20))
+            out.push("  ")
+            out.push(pad_right(pct_s, 4))
+            out.push("  ")
+            out.push(quota_bar(q.effective_percent_remaining, 12, color))
+            out.push("  ")
+            out.push(pad_right(q.spend_priority, 8))
+            out.push("  ")
+            out.push(pad_right(q.runway, 20))
+            out.push("  ")
+            out.push(pad_right(usable, 6))
+            out.push("  ")
+            out.push(trunc_text(q.resets_at, 26))
+            out.push("\n")
+        }
+    }
+    if !snap.quota_attention.is_empty() {
+        for qa in snap.quota_attention {
+            out.push("  ")
+            out.push(ansi(color, "33", "note [${qa.provider}/${qa.scope}] ${qa.kind}: "))
+            out.push(trunc_text(qa.detail, 70))
+            out.push("\n")
+        }
+    }
+    out.push("\n")
+
+    // 6. Local Services & Hardware
+    out.push(section_header("Local Services & Hardware", color))
+    out.push("\n")
+    // Docker
+    if snap.docker.status != "ok" {
+        out.push("  Docker:     unavailable\n")
+    } else if snap.docker.containers.is_empty() {
+        out.push("  Docker:     ok (0 running containers)\n")
+    } else {
+        out.push("  Docker:     ok (${snap.docker.containers.len()} running)\n")
+        for c in snap.docker.containers {
+            out.push("    - ")
+            out.push(pad_right(c.name, 24))
+            out.push(" ")
+            out.push(pad_right(c.status, 24))
+            out.push(" ")
+            out.push(trunc_text(c.ports, 44))
+            out.push("\n")
+        }
+    }
+    // Local LLM
+    let pid_desc = if !snap.llm.pid_file_exists {
+        "no pidfile"
+    } else if snap.llm.pid_alive {
+        "pid ${snap.llm.pid} ALIVE"
+    } else {
+        "pid ${snap.llm.pid} DEAD"
+    }
+    let health_desc = if snap.llm.health_status == "ok" {
+        ansi(color, "32", "${snap.llm.health_url} HTTP ${snap.llm.health_code} (${snap.llm.health_latency_ms}ms)")
+    } else {
+        ansi(color, "90", "${snap.llm.health_url} ${snap.llm.health_status} (${snap.llm.health_latency_ms}ms)")
+    }
+    out.push("  Local LLM:  ${pid_desc} | ${health_desc}\n")
+    if !snap.llm.temp_guard_last_line.is_empty() {
+        out.push("  TempGuard:  ")
+        out.push(trunc_text(snap.llm.temp_guard_last_line, 90))
+        out.push("\n")
+    }
+    // GPU
+    if snap.gpu.status == "ok" {
+        let temp_col = if snap.gpu.temp_c >= 80 { "1;31" } else if snap.gpu.temp_c >= 70 { "33" } else { "32" }
+        out.push("  GPU:        ${snap.gpu.name} | ")
+        out.push(ansi(color, temp_col, "${snap.gpu.temp_c_str} C"))
+        out.push(" | VRAM ${snap.gpu.mem_used_mb}/${snap.gpu.mem_total_mb} MB (${snap.gpu.mem_pct}%)\n")
+    } else {
+        out.push("  GPU:        unavailable\n")
+    }
+
+    // Optional Repo Health
+    if snap.repos_enabled {
+        out.push("\n")
+        out.push(section_header("Repo Health (${snap.repos.len()})", color))
+        out.push("\n")
+        for r in snap.repos {
+            let st_col = if r.status == "clean" { "32" } else if r.status == "dirty" { "33" } else { "90" }
+            let st_txt = if r.status == "dirty" { "dirty (${r.dirty_files})" } else { r.status.clone() }
+            out.push("  ")
+            out.push(pad_right(r.name, 24))
+            out.push(" ")
+            out.push(pad_right(if r.branch.is_empty() { "-" } else { r.branch }, 18))
+            out.push(" ")
+            out.push(ansi(color, st_col, pad_right(st_txt, 14)))
+            out.push(" ")
+            out.push(trunc_text(r.mode, 28))
+            out.push("\n")
+        }
+    }
+
+    out
+}

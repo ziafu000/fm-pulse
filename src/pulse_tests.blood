@@ -1,0 +1,395 @@
+namespace fm_pulse
+
+test "parse_args defaults, precedence, and flags" {
+    // 1. $HOME/ai/firstmate when it exists
+    let e_home = EnvDefaults {
+        user_home: .Some("/tmp/user"),
+        user_home_ai_exists: true,
+    }
+    let c1 = parse_args([], e_home)?
+    assert c1.mode == .Cli
+    assert c1.home == "/tmp/user/ai/firstmate"
+    assert !c1.json
+    assert !c1.no_color
+    assert !c1.fast
+    assert !c1.repos
+    assert c1.port == 4747u16
+
+    // 2. Fallback to cwd when data/secondmates.md exists and $HOME/ai/firstmate does not
+    let e_cwd = EnvDefaults {
+        user_home: .Some("/tmp/user"),
+        user_home_ai_exists: false,
+        cwd_has_secondmates: true,
+    }
+    let c_cwd = parse_args([], e_cwd)?
+    assert c_cwd.home == "."
+
+    // 3. $FM_HOME overrides $HOME/ai/firstmate and cwd
+    let e_fm = EnvDefaults {
+        fm_home: .Some("/tmp/custom-fm"),
+        user_home: .Some("/tmp/user"),
+        user_home_ai_exists: true,
+        cwd_has_secondmates: true,
+        no_color: true,
+    }
+    let c2 = parse_args(["--json", "--fast", "--repos"], e_fm)?
+    assert c2.mode == .Cli
+    assert c2.home == "/tmp/custom-fm"
+    assert c2.json
+    assert c2.no_color
+    assert c2.fast
+    assert c2.repos
+
+    // 4. --home overrides $FM_HOME
+    let c3 = parse_args(["watch", "--home", "/tmp/h2", "--no-color"], e_fm)?
+    assert c3.mode == .Tui
+    assert c3.home == "/tmp/h2"
+    assert c3.no_color
+
+    let c4 = parse_args(["web", "--port=5055", "--home=/tmp/h3"], EnvDefaults {})?
+    assert c4.mode == .Web
+    assert c4.port == 5055u16
+    assert c4.home == "/tmp/h3"
+
+    let c5 = parse_args(["--help"], EnvDefaults {})?
+    assert c5.mode == .Help
+
+    let c6 = parse_args(["-v"], EnvDefaults {})?
+    assert c6.mode == .Version
+}
+
+test "parse_args rejects invalid inputs" {
+    let r1 = try { parse_args(["--port", "0"], EnvDefaults {})? }
+    assert r1.is_err()
+
+    let r2 = try { parse_args(["--port", "70000"], EnvDefaults {})? }
+    assert r2.is_err()
+
+    let r3 = try { parse_args(["--home"], EnvDefaults {})? }
+    assert r3.is_err()
+
+    let r4 = try { parse_args(["tui", "web"], EnvDefaults {})? }
+    assert r4.is_err()
+
+    let r5 = try { parse_args(["--unknown-flag"], EnvDefaults {})? }
+    assert r5.is_err()
+}
+
+test "parse_bridge_url resolves defaults and custom endpoints" {
+    let d1 = parse_bridge_url("")
+    assert d1.host == "127.0.0.1"
+    assert d1.port == 8088u16
+    assert d1.path == "/health"
+    assert d1.display_url == "http://127.0.0.1:8088/health"
+
+    let d2 = parse_bridge_url("http://localhost:9090/v1/health")
+    assert d2.host == "localhost"
+    assert d2.ip == std.sys.Ipv4Addr.LOCALHOST
+    assert d2.port == 9090u16
+    assert d2.path == "/v1/health"
+    assert d2.display_url == "http://localhost:9090/v1/health"
+
+    let d3 = parse_bridge_url("http://127.0.0.1:11434")
+    assert d3.port == 11434u16
+    assert d3.path == "/health"
+    assert d3.display_url == "http://127.0.0.1:11434/health"
+}
+
+test "parse_secondmates_md handles nested parens and multiple entries" {
+    let md = """
+- alpha - Own platform (v2) engineering. (home: /tmp/sm/alpha; scope: web (next.js) and api; projects: AlphaApp, AlphaCli; added 2026-12-08)
+- beta - Own docs. (home: /tmp/sm/beta; scope: docs; projects: DocsRepo; added 2026-12-10)
+"""
+    let list = parse_secondmates_md(md)
+    assert list.len() == 2
+    assert list[0].id == "alpha"
+    assert list[0].summary == "Own platform (v2) engineering."
+    assert list[0].home == "/tmp/sm/alpha"
+    assert list[0].projects == "AlphaApp, AlphaCli"
+    assert list[1].id == "beta"
+    assert list[1].home == "/tmp/sm/beta"
+    assert list[1].projects == "DocsRepo"
+}
+
+test "parse_meta and extract_pr_url" {
+    let txt = """
+window=default:w32:p2
+kind=ship
+mode=direct-PR
+yolo=off
+harness=agy
+model=gemini-4-neon-high
+project=/srv/firstmate/projects/demo-repo
+branch=fm/demo-pr
+pr=https://github.com/org/demo-repo/pull/42
+"""
+    let m = parse_meta("demo-task", txt)
+    assert m.id == "demo-task"
+    assert m.kind == "ship"
+    assert m.mode == "direct-PR"
+    assert m.yolo == "off"
+    assert m.harness == "agy"
+    assert m.model == "gemini-4-neon-high"
+    assert m.window == "default:w32:p2"
+    assert m.pr == "https://github.com/org/demo-repo/pull/42"
+    assert path_basename(m.project) == "demo-repo"
+
+    assert extract_pr_url("done: opened https://github.com/a/b/pull/108 ready") == "https://github.com/a/b/pull/108"
+    assert extract_pr_url("PR at https://gitlab.com/team/app/-/merge_requests/9, checks green") == "https://gitlab.com/team/app/-/merge_requests/9"
+    assert extract_pr_url("https://example.com/docs/readme") == ""
+}
+
+test "parse_status_file tracks open decisions and exact key resolution" {
+    let st_txt = """
+working [at=1000]: started implementation
+needs-decision [key=pick-db] [at=1100]: choose postgres or sqlite
+needs-decision [corr=abc] [at=1150]: [key=post-colon-key] approve preview
+working [at=1200]: still working on non-db modules
+resolved [key=other-key] [at=1250]: unrelated resolution
+needs-decision [key=pick-ui] [at=1300]: confirm dark theme
+resolved [key=pick-db] [at=1400]: Captain chose postgres
+resolved [key=post-colon-key] [at=1450]: approved preview
+done [at=1500]: ready for review https://github.com/org/repo/pull/7
+"""
+    let parsed = parse_status_file(st_txt, 1800)
+    assert parsed.latest_state == "done"
+    assert parsed.latest_epoch == 1500
+    assert parsed.latest_age == "5m"
+    assert parsed.latest_pr_url == "https://github.com/org/repo/pull/7"
+    assert parsed.open_decisions.len() == 1
+    assert parsed.open_decisions[0].key == "pick-ui"
+    assert parsed.open_decisions[0].message == "confirm dark theme"
+    assert derive_secondmate_status(true, true, true, "needs-decision") == "blocked"
+    assert derive_secondmate_status(true, true, true, "done") == "idle"
+}
+
+test "parse_backlog_md separates In flight and Queued and skips Done" {
+    let bl = """
+# Backlog
+
+## In flight
+- [ ] task-a - Build radar v1 (repo: fm-pulse) (kind: ship) (since 2027-01-01)
+- [ ] task-b - Audit PR https://github.com/org/x/pull/5 (repo: x) (kind: scout)
+
+## Queued
+- [ ] task-c - Deferred work (repo: y) (kind: captain) (hold: fm-hold-v1:abc) (hold-kind: captain)
+  Captain hold set: 2026-12-10T13:03:45Z
+
+## Done
+- [x] task-old - Finished item (repo: z) (kind: ship)
+"""
+    let (inf, q) = parse_backlog_md(bl, "main")
+    assert inf.len() == 2
+    assert inf[0].id == "task-a"
+    assert inf[0].repo == "fm-pulse"
+    assert inf[0].kind == "ship"
+    assert inf[0].owner_home == "main"
+    assert inf[1].pr_url == "https://github.com/org/x/pull/5"
+    assert q.len() == 1
+    assert q[0].id == "task-c"
+    assert q[0].hold
+    assert q[0].repo == "y"
+}
+
+test "parse_quota_toon parses pools, exhaustion join, and attention" {
+    let toon = """
+bin: ~/.nvm/versions/node/v24.20.0/bin/quota-axi
+generatedAt: "2026-12-31T17:08:32.306Z"
+quota[2]{provider,scope,effectivePercentRemaining,spendPriority,runway,confidence,limitedBy,resetsAt}:
+  agy,gemini,32,-0.0452,projected_exhaustion,established,gemini_5h,"2026-12-31T17:26:02.000Z"
+  agy,claude_gpt,0,-1.3531,exhausted_now,unknown,claude_gpt_weekly,"2027-01-02T12:58:55.000Z"
+exhaustion[2]{provider,scope,usableRunwaySeconds,projectedExhaustedAt,limitingWindowId}:
+  agy,gemini,259031,"2027-01-03T17:05:43.766Z",gemini_weekly
+  agy,claude_gpt,0,"2026-12-31T17:08:32.306Z",claude_gpt_weekly
+attention[3]{provider,scope,kind,detail,remedy}:
+  claude,all,error,Claude quota unavailable (403),none
+  agy,all,reused,"last refreshed 2026-12-31T17:06:58.636Z",none
+  codex,all,auth_required,Codex sign-in required,none
+"""
+    let res = parse_quota_toon(toon)
+    assert res.pools.len() == 2
+    assert res.pools[0].provider == "agy"
+    assert res.pools[0].scope == "gemini"
+    assert res.pools[0].effective_percent_remaining == 32
+    assert res.pools[0].spend_priority == "-0.0452"
+    assert res.pools[0].runway == "projected_exhaustion"
+    assert res.pools[0].resets_at == "2026-12-31T17:26:02.000Z"
+    assert res.pools[0].usable_runway_seconds == 259031
+    assert res.pools[1].effective_percent_remaining == 0
+    assert res.pools[1].usable_runway_seconds == 0
+    // reused attention lines are filtered out
+    assert res.attention.len() == 2
+    assert res.attention[0].provider == "claude"
+    assert res.attention[1].kind == "auth_required"
+}
+
+test "parse_meminfo, docker_ps, and nvidia_smi" {
+    let mem = """
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:   12288000 kB
+"""
+    let (used, total, pct) = parse_meminfo(mem)
+    assert total == 16000
+    assert used == 4000
+    assert pct == 25
+
+    let dps = "app-web\tUp 2 hours\t0.0.0.0:3001->3001/tcp\napp-api\tUp 2 hours (healthy)\t3000/tcp\n"
+    let cs = parse_docker_ps(dps)
+    assert cs.len() == 2
+    assert cs[0].name == "app-web"
+    assert cs[1].status == "Up 2 hours (healthy)"
+
+    let gpu = parse_nvidia_smi("NVIDIA GeForce RTX 3050 Laptop GPU, 82.50, 2048, 4096\n")
+    assert gpu.status == "ok"
+    assert gpu.temp_c == 82
+    assert gpu.temp_c_str == "82.50"
+    assert gpu.mem_used_mb == 2048
+    assert gpu.mem_total_mb == 4096
+    assert gpu.mem_pct == 50
+}
+
+test "dynamic secondmate add, remove, unlaunched, orphan, and nested child discovery" {
+    provide { std.sys.MemFs } {
+        let root = "/fm"
+        let sm_alpha = "/homes/alpha"
+        let sm_gamma = "/homes/gamma"
+
+        std.sys.Fs.make_dir_all("${root}/data")?
+        std.sys.Fs.make_dir_all("${root}/state")?
+        std.sys.Fs.make_dir_all("${root}/state/alpha.inbox")?
+        std.sys.Fs.make_dir_all("${root}/state/alpha.inbox/handled")?
+        std.sys.Fs.make_dir_all("${sm_alpha}/data")?
+        std.sys.Fs.make_dir_all("${sm_alpha}/state")?
+
+        // Initial secondmates.md: alpha (launched), beta (unlaunched), missing-home (orphan)
+        std.sys.write_text("${root}/data/secondmates.md", """
+- alpha - Own Alpha (home: ${sm_alpha}; scope: alpha; projects: AlphaRepo)
+- beta - Own Beta (home: /homes/beta; scope: beta; projects: BetaRepo)
+- ghost-dir - Missing home dir (home: /homes/does-not-exist; scope: x; projects: X)
+""")?
+
+        // Main state metas: alpha (valid), ghost-dir (missing home -> orphan), rogue (unregistered -> orphan), ship-main (ship)
+        std.sys.write_text("${root}/state/alpha.meta", "kind=secondmate\nharness=agy\nmodel=gemini-4\nwindow=w1:p1\nhome=${sm_alpha}\n")?
+        std.sys.write_text("${root}/state/alpha.status", "working [at=950]: supervising child ship\n")?
+        std.sys.write_text("${root}/state/alpha.inbox/001.msg", "hello\n")?
+        std.sys.write_text("${root}/state/alpha.inbox/002.msg", "world\n")?
+        std.sys.write_text("${root}/state/alpha.inbox/handled/000.msg", "old\n")?
+
+        std.sys.write_text("${root}/state/ghost-dir.meta", "kind=secondmate\nhome=/homes/does-not-exist\n")?
+        std.sys.write_text("${root}/state/rogue.meta", "kind=secondmate\nhome=${sm_alpha}\n")?
+
+        std.sys.write_text("${root}/state/ship-main.meta", "kind=ship\nmode=local-only\nyolo=off\nproject=/fm/projects/core\n")?
+        std.sys.write_text("${root}/state/ship-main.status", "working [at=980]: building\n")?
+
+        // Nested child ship + backlog inside alpha's home
+        std.sys.write_text("${sm_alpha}/state/child-ship-1.meta", "kind=ship\nmode=direct-PR\nyolo=on\nproject=/fm/projects/AlphaRepo\n")?
+        std.sys.write_text("${sm_alpha}/state/child-ship-1.status", "working [at=990]: opened https://github.com/org/AlphaRepo/pull/19\n")?
+        std.sys.write_text("${sm_alpha}/state/child-ship-1.check.sh", "#!/bin/sh\necho ok\n")?
+        std.sys.write_text("${sm_alpha}/data/backlog.md", "## In flight\n- [ ] child-ship-1 - Ship feature (repo: AlphaRepo) (kind: ship)\n")?
+
+        let scan1 = scan_fleet_fs(root, 1000)
+        assert scan1.secondmates.len() == 4
+
+        // alpha: working, 1 active child, 2 unread msgs
+        assert scan1.secondmates[0].id == "alpha"
+        assert scan1.secondmates[0].status == "working"
+        assert scan1.secondmates[0].unread_inbox == 2
+        assert scan1.secondmates[0].active_child_count == 1
+        assert scan1.secondmates[0].active_child_names[0] == "child-ship-1"
+
+        // beta: registered without .meta -> unlaunched
+        assert scan1.secondmates[1].id == "beta"
+        assert scan1.secondmates[1].status == "unlaunched"
+
+        // ghost-dir: has .meta but home directory missing -> orphan
+        assert scan1.secondmates[2].id == "ghost-dir"
+        assert scan1.secondmates[2].status == "orphan"
+
+        // rogue: in state/*.meta but missing from secondmates.md -> orphan
+        assert scan1.secondmates[3].id == "rogue"
+        assert scan1.secondmates[3].status == "orphan"
+
+        // Nested child ship discovered in tasks with owner_home == "alpha" and PR URL
+        let found_child = false
+        for t in scan1.tasks {
+            if t.id == "child-ship-1" && t.owner_home == "alpha" {
+                found_child = true
+                assert t.pr_url == "https://github.com/org/AlphaRepo/pull/19"
+                assert t.has_check_watcher
+                assert t.yolo == "on"
+            }
+        }
+        assert found_child
+        assert scan1.backlog_in_flight.len() == 1
+        assert scan1.backlog_in_flight[0].owner_home == "alpha"
+
+        // Dynamically ADD gamma and RETIRE beta + rogue + ghost-dir!
+        std.sys.Fs.make_dir_all("${sm_gamma}/state")?
+        std.sys.Fs.remove("${root}/state/rogue.meta")?
+        std.sys.Fs.remove("${root}/state/ghost-dir.meta")?
+        std.sys.write_text("${root}/data/secondmates.md", """
+- alpha - Own Alpha (home: ${sm_alpha}; scope: alpha; projects: AlphaRepo)
+- gamma - Newly added Gamma (home: ${sm_gamma}; scope: gamma; projects: GammaRepo)
+""")?
+        std.sys.write_text("${root}/state/gamma.meta", "kind=secondmate\nharness=agy\nmodel=gemini-4\nhome=${sm_gamma}\n")?
+        std.sys.write_text("${root}/state/gamma.status", "done [at=1010]: standing by\n")?
+
+        let scan2 = scan_fleet_fs(root, 1020)
+        assert scan2.secondmates.len() == 2
+        assert scan2.secondmates[0].id == "alpha"
+        assert scan2.secondmates[1].id == "gamma"
+        assert scan2.secondmates[1].status == "idle"
+    }
+}
+
+test "alerts trigger on low quota, high gpu temp, open decisions, and orphan agents" {
+    let snap = Snapshot {
+        home: "/fm",
+        refreshed_at_epoch: 2000,
+        refreshed_at_iso: "2027-01-01T00:00:00Z",
+        secondmates: [
+            SecondmateInfo {
+                id: "orphan-sm",
+                status: "orphan",
+                registered: false,
+                has_meta: true,
+                open_decisions: [OpenDecision { key: "k1", epoch: 1900, message: "approve plan" }],
+            },
+        ],
+        quotas: [
+            QuotaPool { provider: "agy", scope: "claude_gpt", effective_percent_remaining: 10, runway: "low" },
+            QuotaPool { provider: "agy", scope: "gemini", effective_percent_remaining: 45, runway: "ok" },
+        ],
+        gpu: GpuInfo { status: "ok", name: "RTX 3050", temp_c: 83, temp_c_str: "83.0", mem_used_mb: 3000, mem_total_mb: 4096, mem_pct: 73 },
+    }
+    build_summary_and_alerts(mut snap)
+    assert snap.summary.blocked_dead_orphan == 1
+    assert snap.summary.open_decisions == 1
+    // Alerts: orphan agent + decision k1 + low quota (10% < 15%) + GPU temp (83 >= 80) = 4
+    assert snap.alerts.len() == 4
+
+    // Round-trip JSON serialization
+    let encoded = std.json.encode(snap)
+    let decoded = std.json.decode<Snapshot>(encoded)?
+    assert decoded.summary.open_decisions == 1
+    assert decoded.alerts.len() == 4
+    assert decoded.gpu.temp_c == 83
+}
+
+test "http request parsing and response building" {
+    let r1 = parse_http_request("GET /api/snapshot?repos=1&force=1 HTTP/1.1\r\nHost: 127.0.0.1:4747\r\n\r\n")
+    assert r1.method == "GET"
+    assert r1.path == "/api/snapshot"
+    assert r1.query == "repos=1&force=1"
+
+    let r2 = parse_http_request("POST /api/snapshot HTTP/1.1\r\n")
+    assert r2.method == "POST"
+    assert r2.path == "/api/snapshot"
+
+    let resp = build_http_response(200, "OK", "application/json", "{\"ok\":true}")
+    let txt = resp.to_str()?
+    assert txt.starts_with("HTTP/1.1 200 OK\r\n")
+    assert txt.contains("Content-Length: 11\r\n")
+    assert txt.ends_with("{\"ok\":true}")
+}

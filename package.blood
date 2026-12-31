@@ -1,0 +1,4 @@
+Package {
+    name: "fm_pulse"
+    entry: "fm_pulse.main"
+}

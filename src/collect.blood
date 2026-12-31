@@ -1,0 +1,852 @@
+namespace fm_pulse
+
+pub const FAST_CADENCE_NS: u64 = 2_000_000_000
+pub const MEDIUM_CADENCE_NS: u64 = 5_000_000_000
+pub const SLOW_CADENCE_NS: u64 = 60_000_000_000
+
+pub struct FleetScan {
+    pub secondmates: Vec<SecondmateInfo> = [],
+    pub tasks: Vec<TaskInfo> = [],
+    pub backlog_in_flight: Vec<BacklogItem> = [],
+    pub backlog_queued: Vec<BacklogItem> = [],
+}
+
+pub struct Collector {
+    pub home: str,
+    pub fast_mode: bool = false,
+    pub include_repos: bool = false,
+    pub last_fast_ns: u64 = 0,
+    pub last_medium_ns: u64 = 0,
+    pub last_slow_ns: u64 = 0,
+    pub has_fast: bool = false,
+    pub has_medium: bool = false,
+    pub has_slow: bool = false,
+    pub docker: DockerInfo = DockerInfo {},
+    pub gpu: GpuInfo = GpuInfo {},
+    pub llm: LlmInfo = LlmInfo {},
+    pub quota_status: str = "unavailable",
+    pub quotas: Vec<QuotaPool> = [],
+    pub quota_attention: Vec<QuotaAttention> = [],
+    pub repos: Vec<RepoHealth> = [],
+    pub cached_snapshot: Snapshot = Snapshot {},
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CollectOptions {
+    pub fast_mode: bool = false,
+    pub include_repos: bool = false,
+}
+
+pub fn Collector.new(home: str, opts: CollectOptions) -> Collector {
+    Collector {
+        home: home.clone(),
+        fast_mode: opts.fast_mode,
+        include_repos: opts.include_repos,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn is_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind == .Dir {
+        return true
+    }
+    if st.kind == .Symlink {
+        // Resolve symlink target to confirm directory exists
+        let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return false }
+        let _ = entries.len()
+        return true
+    }
+    false
+}
+
+priv fn count_unread_inbox(inbox_dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(inbox_dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let count: u64 = 0
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".msg") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn scan_home_tasks(home_dir: str, owner_home: str, skip_secondmates: bool, now_epoch: i64) -> Vec<TaskInfo> needs { std.sys.Fs } {
+    let out: Vec<TaskInfo> = []
+    let state_dir = std.path.join(home_dir, "state")
+    let entries = try { std.sys.Fs.list(state_dir)? } catch { std.sys.IoError { .. } => return out }
+
+    let meta_ids: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".meta") {
+            let id = e.name[0..e.name.len() - 5].clone()
+            if !id.is_empty() {
+                meta_ids.push(move id)
+            }
+        }
+    }
+    meta_ids.sort()
+
+    for id in meta_ids {
+        let meta_path = std.path.join(state_dir, "${id}.meta")
+        let meta_text = read_text_opt(meta_path) ?? ""
+        let meta = parse_meta(id, meta_text)
+        if skip_secondmates && meta.kind == "secondmate" {
+            continue
+        }
+        let status_path = std.path.join(state_dir, "${id}.status")
+        let status_text = read_text_opt(status_path) ?? ""
+        let st = parse_status_file(status_text, now_epoch)
+
+        let check_path = std.path.join(state_dir, "${id}.check.sh")
+        let check_opt = read_text_opt(check_path)
+        let has_check = check_opt.is_some()
+        let check_pr = if check_opt is .Some(ct) { extract_pr_url(ct) } else { "" }
+
+        let pr_url = if !meta.pr.is_empty() {
+            meta.pr.clone()
+        } else if !check_pr.is_empty() {
+            check_pr
+        } else {
+            st.latest_pr_url.clone()
+        }
+
+        let inbox_dir = std.path.join(state_dir, "${id}.inbox")
+        let unread = count_unread_inbox(inbox_dir)
+
+        let derived = derive_task_status(st.latest_state)
+        let proj = if !meta.project.is_empty() {
+            path_basename(meta.project)
+        } else if !meta.projects.is_empty() {
+            meta.projects.clone()
+        } else {
+            ""
+        }
+
+        out.push(TaskInfo {
+            id: id.clone(),
+            owner_home: owner_home.clone(),
+            project: proj,
+            kind: if meta.kind.is_empty() { "ship" } else { meta.kind.clone() },
+            mode: meta.mode.clone(),
+            yolo: meta.yolo.clone(),
+            harness: meta.harness.clone(),
+            model: meta.model.clone(),
+            window: meta.window.clone(),
+            branch: meta.branch.clone(),
+            status: derived,
+            pr_url,
+            has_check_watcher: has_check,
+            unread_inbox: unread,
+            latest_status_state: st.latest_state,
+            latest_status_line: st.latest_line,
+            latest_status_epoch: st.latest_epoch,
+            latest_status_age: st.latest_age,
+            status_tail: st.tail,
+            open_decisions: st.open_decisions,
+        })
+    }
+    out
+}
+
+pub fn scan_fleet_fs(home: str, now_epoch: i64) -> FleetScan needs { std.sys.Fs } {
+    let scan = FleetScan {}
+    let data_dir = std.path.join(home, "data")
+    let state_dir = std.path.join(home, "state")
+
+    // 1. Parse registered secondmates from <FM_HOME>/data/secondmates.md
+    let sm_md_text = read_text_opt(std.path.join(data_dir, "secondmates.md")) ?? ""
+    let reg_list = parse_secondmates_md(sm_md_text)
+    let reg_map: Map<str, RegisteredSecondmate> = Map.new()
+    let ordered_sm_ids: Vec<str> = []
+    let seen_sm: Set<str> = Set.new()
+    for r in reg_list {
+        let rid = r.id.clone()
+        if !seen_sm.contains(rid) {
+            let _ = seen_sm.insert(rid.clone())
+            ordered_sm_ids.push(rid.clone())
+        }
+        reg_map.insert(move rid, r.clone())
+    }
+
+    // 2. Scan <FM_HOME>/state/*.meta to discover all live/recorded metadata
+    let sm_meta_map: Map<str, MetaRecord> = Map.new()
+    let extra_sm_ids: Vec<str> = []
+    let state_entries = try { std.sys.Fs.list(state_dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in state_entries {
+        if e.kind == .File && e.name.ends_with(".meta") {
+            let id = e.name[0..e.name.len() - 5].clone()
+            if id.is_empty() {
+                continue
+            }
+            let txt = read_text_opt(std.path.join(state_dir, e.name)) ?? ""
+            let rec = parse_meta(id, txt)
+            if rec.kind == "secondmate" {
+                if !seen_sm.contains(id) {
+                    let _ = seen_sm.insert(id.clone())
+                    extra_sm_ids.push(id.clone())
+                }
+                sm_meta_map.insert(id.clone(), move rec)
+            }
+        }
+    }
+    extra_sm_ids.sort()
+    for eid in extra_sm_ids {
+        ordered_sm_ids.push(eid.clone())
+    }
+
+    // 3. Scan main home's non-secondmate tasks (ships, scouts, etc.) and backlog
+    let main_tasks = scan_home_tasks(home, "main", true, now_epoch)
+    for t in move main_tasks {
+        scan.tasks.push(move t)
+    }
+    let main_backlog_txt = read_text_opt(std.path.join(data_dir, "backlog.md")) ?? ""
+    let (main_if, main_q) = parse_backlog_md(main_backlog_txt, "main")
+    for item in move main_if {
+        scan.backlog_in_flight.push(move item)
+    }
+    for item in move main_q {
+        scan.backlog_queued.push(move item)
+    }
+
+    // 4. Assemble each dynamically discovered secondmate and scan its nested home
+    let scanned_homes: Set<str> = Set.new()
+    for sm_id in ordered_sm_ids {
+        let reg_opt = reg_map.lookup(sm_id)
+        let meta_opt = sm_meta_map.lookup(sm_id)
+        let registered = reg_opt.is_some()
+        let has_meta = meta_opt.is_some()
+
+        let reg_summary = if reg_opt is .Some(r) { r.summary.clone() } else { "" }
+        let reg_home = if reg_opt is .Some(r) { r.home.clone() } else { "" }
+        let reg_projects = if reg_opt is .Some(r) { r.projects.clone() } else { "" }
+
+        let meta_home = if meta_opt is .Some(m) { m.home.clone() } else { "" }
+        let meta_wt = if meta_opt is .Some(m) { m.worktree.clone() } else { "" }
+        let meta_projects = if meta_opt is .Some(m) { m.projects.clone() } else { "" }
+        let harness = if meta_opt is .Some(m) { m.harness.clone() } else { "" }
+        let model = if meta_opt is .Some(m) { m.model.clone() } else { "" }
+        let effort = if meta_opt is .Some(m) { m.effort.clone() } else { "" }
+        let window = if meta_opt is .Some(m) { m.window.clone() } else { "" }
+
+        let home_path = if !meta_home.is_empty() {
+            meta_home
+        } else if !reg_home.is_empty() {
+            reg_home
+        } else {
+            meta_wt
+        }
+        let projects = if !reg_projects.is_empty() { reg_projects } else { meta_projects }
+        let home_exists = is_dir_exists(home_path)
+
+        let st_txt = read_text_opt(std.path.join(state_dir, "${sm_id}.status")) ?? ""
+        let st = parse_status_file(st_txt, now_epoch)
+        let unread = count_unread_inbox(std.path.join(state_dir, "${sm_id}.inbox"))
+
+        let derived = derive_secondmate_status(
+            registered,
+            has_meta,
+            home_exists,
+            st.latest_state,
+        )
+
+        let active_children: Vec<str> = []
+        let total_children: u64 = 0
+        if registered && home_exists && !scanned_homes.contains(home_path) {
+            let _ = scanned_homes.insert(home_path.clone())
+            let child_tasks = scan_home_tasks(home_path, sm_id, true, now_epoch)
+            total_children = child_tasks.len()
+            for ct in move child_tasks {
+                if ct.status != "done" {
+                    active_children.push(ct.id.clone())
+                }
+                scan.tasks.push(move ct)
+            }
+            let child_bl_txt = read_text_opt(std.path.join(std.path.join(home_path, "data"), "backlog.md")) ?? ""
+            let (c_if, c_q) = parse_backlog_md(child_bl_txt, sm_id)
+            for item in move c_if {
+                scan.backlog_in_flight.push(move item)
+            }
+            for item in move c_q {
+                scan.backlog_queued.push(move item)
+            }
+        }
+
+        let active_cnt = active_children.len()
+        scan.secondmates.push(SecondmateInfo {
+            id: sm_id.clone(),
+            summary: reg_summary,
+            home: home_path,
+            projects,
+            status: derived,
+            harness,
+            model,
+            effort,
+            window,
+            unread_inbox: unread,
+            active_child_count: active_cnt,
+            active_child_names: move active_children,
+            total_child_count: total_children,
+            latest_status_state: st.latest_state,
+            latest_status_line: st.latest_line,
+            latest_status_epoch: st.latest_epoch,
+            latest_status_age: st.latest_age,
+            status_tail: st.tail,
+            open_decisions: st.open_decisions,
+            registered,
+            has_meta,
+            home_exists,
+        })
+    }
+
+    scan
+}
+
+pub fn build_summary_and_alerts(mut snap: Snapshot) {
+    let working: u64 = 0
+    let idle_done: u64 = 0
+    let paused: u64 = 0
+    let bad: u64 = 0
+    let open_dec: u64 = 0
+    let open_pr: u64 = 0
+    let alerts: Vec<Alert> = []
+
+    for sm in snap.secondmates {
+        if sm.status == "working" {
+            working += 1
+        } else if sm.status == "idle" {
+            idle_done += 1
+        } else if sm.status == "paused" {
+            paused += 1
+        } else if sm.status == "blocked" || sm.status == "dead" || sm.status == "orphan" {
+            bad += 1
+            let reason = if sm.status == "orphan" {
+                if !sm.registered {
+                    "secondmate meta exists without registration in secondmates.md"
+                } else {
+                    "secondmate home directory does not exist: ${sm.home}"
+                }
+            } else if !sm.latest_status_line.is_empty() {
+                sm.latest_status_line.clone()
+            } else {
+                "secondmate is ${sm.status}"
+            }
+            alerts.push(Alert {
+                severity: "critical",
+                kind: "agent",
+                source: sm.id.clone(),
+                key: sm.status.clone(),
+                message: reason,
+            })
+        }
+        for d in sm.open_decisions {
+            open_dec += 1
+            alerts.push(Alert {
+                severity: "critical",
+                kind: "decision",
+                source: sm.id.clone(),
+                key: d.key.clone(),
+                message: d.message.clone(),
+            })
+        }
+    }
+
+    for t in snap.tasks {
+        if t.status == "working" {
+            working += 1
+        } else if t.status == "done" {
+            idle_done += 1
+        } else if t.status == "paused" {
+            paused += 1
+        } else if t.status == "blocked" || t.status == "dead" {
+            bad += 1
+            let reason = if !t.latest_status_line.is_empty() {
+                t.latest_status_line.clone()
+            } else {
+                "task is ${t.status}"
+            }
+            alerts.push(Alert {
+                severity: "critical",
+                kind: "agent",
+                source: "${t.owner_home}/${t.id}",
+                key: t.status.clone(),
+                message: reason,
+            })
+        }
+        if !t.pr_url.is_empty() || t.has_check_watcher {
+            open_pr += 1
+        }
+        for d in t.open_decisions {
+            open_dec += 1
+            alerts.push(Alert {
+                severity: "critical",
+                kind: "decision",
+                source: "${t.owner_home}/${t.id}",
+                key: d.key.clone(),
+                message: d.message.clone(),
+            })
+        }
+    }
+
+    for q in snap.quotas {
+        if q.effective_percent_remaining < 15 {
+            let sev = if q.effective_percent_remaining <= 5 { "critical" } else { "warn" }
+            let rw = if q.usable_runway_seconds > 0 {
+                format_runway_seconds(q.usable_runway_seconds)
+            } else {
+                q.runway.clone()
+            }
+            alerts.push(Alert {
+                severity: sev,
+                kind: "quota",
+                source: "${q.provider}/${q.scope}",
+                key: "low-quota",
+                message: "${q.effective_percent_remaining}% remaining (${rw})",
+            })
+        }
+    }
+
+    if snap.gpu.status == "ok" && snap.gpu.temp_c >= 80 {
+        alerts.push(Alert {
+            severity: "critical",
+            kind: "gpu",
+            source: snap.gpu.name.clone(),
+            key: "gpu-temp",
+            message: "GPU temperature ${snap.gpu.temp_c_str} C (>= 80 C)",
+        })
+    }
+
+    snap.summary.working = working
+    snap.summary.idle_done = idle_done
+    snap.summary.paused = paused
+    snap.summary.blocked_dead_orphan = bad
+    snap.summary.open_decisions = open_dec
+    snap.summary.open_pr_watch = open_pr
+    snap.summary.secondmate_count = snap.secondmates.len()
+    snap.summary.task_count = snap.tasks.len()
+    snap.alerts = move alerts
+}
+
+priv fn run_cmd_capture(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn collect_docker() -> DockerInfo needs { std.sys.Process } {
+    let res = run_cmd_capture(
+        "docker",
+        ["ps", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"],
+        "",
+        2_000_000_000,
+    )
+    let .Some(out) = res else { return DockerInfo { status: "unavailable" } }
+    if out.timed_out {
+        return DockerInfo { status: "unavailable" }
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            DockerInfo {
+                status: "ok",
+                containers: parse_docker_ps(out.stdout),
+            }
+        }
+        _ => DockerInfo { status: "unavailable" }
+    }
+}
+
+priv fn collect_gpu() -> GpuInfo needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["--query-gpu=name,temperature.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"]
+    let res = run_cmd_capture("nvidia-smi", args, "", 2_000_000_000)
+    if res is .Some(out) && !out.timed_out {
+        match out.status {
+            .Code { code } if code == 0u8 => {
+                let parsed = parse_nvidia_smi(out.stdout)
+                if parsed.status == "ok" {
+                    return parsed
+                }
+            }
+            _ => ()
+        }
+    }
+    let wsl_smi = "/usr/lib/wsl/lib/nvidia-smi"
+    let has_wsl = try { std.sys.Fs.exists(wsl_smi)? } catch { std.sys.IoError { .. } => false }
+    if !has_wsl {
+        return GpuInfo { status: "unavailable" }
+    }
+    let wres = run_cmd_capture(wsl_smi, args, "", 2_000_000_000)
+    let .Some(wout) = wres else { return GpuInfo { status: "unavailable" } }
+    if wout.timed_out {
+        return GpuInfo { status: "unavailable" }
+    }
+    match wout.status {
+        .Code { code } if code == 0u8 => parse_nvidia_smi(wout.stdout)
+        _ => GpuInfo { status: "unavailable" }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct BridgeEndpoint {
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 8088u16,
+    pub path: str = "/health",
+    pub display_url: str = "http://127.0.0.1:8088/health",
+}
+
+pub fn parse_bridge_url(raw: str) -> BridgeEndpoint {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return BridgeEndpoint {}
+    }
+    let rest = if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let host_port = rest.clone()
+    let path = "/health"
+    let sl = std.text.find_sub_in(rest, 0, rest.len(), "/")
+    if sl is .Some(idx) {
+        host_port = rest[0..idx].clone()
+        let p = rest[idx..rest.len()].trim()
+        if !p.is_empty() && p != "/" {
+            path = p
+        }
+    }
+    let host = host_port.clone()
+    let port: u16 = 8088u16
+    let col = std.text.find_sub_in(host_port, 0, host_port.len(), ":")
+    if col is .Some(ci) {
+        host = host_port[0..ci].trim()
+        let port_s = host_port[ci + 1..host_port.len()].trim()
+        let parsed_p = try { std.num.parse_u64(port_s)? } catch { std.Malformed { .. } | std.Overflow {} => 8088 }
+        if parsed_p >= 1 && parsed_p <= 65535 {
+            port = parsed_p.to_u16()
+        }
+    }
+    if host.is_empty() {
+        host = "127.0.0.1"
+    }
+    let ip = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host)? } catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
+    }
+    let display_url = "http://${host}:${port}${path}"
+    BridgeEndpoint { ip, host, port, path, display_url }
+}
+
+priv fn probe_llm_health() -> (str, str, u64, u64) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let url_env = std.sys.Env.var("LLM_BRIDGE_URL") ?? "http://127.0.0.1:8088"
+    let ep = parse_bridge_url(url_env)
+    let t0 = std.sys.Clock.now()
+    let addr = std.sys.SocketAddr.V4 { ip: ep.ip, port: ep.port }
+    let ts = std.os.Timespec { sec: 0, nsec: 500_000_000 }
+    let fd_res = try { std.sys.Net.connect(addr, .Some(ts))? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(_) => {
+            let dt = (std.sys.Clock.now() - t0) / 1_000_000
+            return (ep.display_url, "down", 0, dt)
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = "GET ${ep.path} HTTP/1.0\r\nHost: ${ep.host}\r\nConnection: close\r\n\r\n"
+    let send_ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !send_ok {
+        let dt = (std.sys.Clock.now() - t0) / 1_000_000
+        return (ep.display_url, "error", 0, dt)
+    }
+
+    let poller_res = try { std.sys.Poll.open()? }
+    let poller = match move poller_res {
+        .Ok(p) => move p
+        .Err(_) => {
+            let dt = (std.sys.Clock.now() - t0) / 1_000_000
+            return (ep.display_url, "error", 0, dt)
+        }
+    }
+    defer {
+        let _ = (try { std.sys.Poll.close(mut poller)? }).is_ok()
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        let dt = (std.sys.Clock.now() - t0) / 1_000_000
+        return (ep.display_url, "error", 0, dt)
+    }
+
+    let evs: Vec<std.sys.PollEvent> = []
+    let ready = try { std.sys.Poll.wait(mut poller, mut evs, .Some(500_000_000))? } catch { std.sys.IoError { .. } => 0 }
+    if ready == 0 {
+        let dt = (std.sys.Clock.now() - t0) / 1_000_000
+        return (ep.display_url, "timeout", 0, dt)
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let n = try { std.sys.Net.recv_upto(fd, mut buf, 512)? } catch { std.sys.IoError { .. } => 0 }
+    let dt = (std.sys.Clock.now() - t0) / 1_000_000
+    if n == 0 {
+        return (ep.display_url, "error", 0, dt)
+    }
+    let resp = std.text.from_utf8_lossy(buf.view_of())
+    // Parse "HTTP/1.x 200 OK"
+    let first_line = try { std.text.split_once(resp, "\n")?.before } catch { NotFound {} => resp }
+    let parts = std.text.split_whitespace(strip_cr(first_line))
+    let code: u64 = if parts.len() >= 2 {
+        try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow {} => 0 }
+    } else {
+        0
+    }
+    if code >= 200 && code < 300 {
+        (ep.display_url, "ok", code, dt)
+    } else if code > 0 {
+        (ep.display_url, "degraded", code, dt)
+    } else {
+        (ep.display_url, "error", 0, dt)
+    }
+}
+
+priv fn collect_llm_files(mut llm: LlmInfo) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pid_path = if std.sys.Env.var("LLM_BRIDGE_PID") is .Some(p) && !p.trim().is_empty() {
+        p.trim()
+    } else if std.sys.Env.var("HOME") is .Some(uh) && !uh.trim().is_empty() {
+        std.path.join(std.path.join(uh.trim(), "llm"), "wsl-bridge.pid")
+    } else {
+        ""
+    }
+    if !pid_path.is_empty() && read_text_opt(pid_path) is .Some(pid_txt) {
+        llm.pid_file_exists = true
+        let pid_val = try { std.num.parse_u64(strip_cr(pid_txt).trim())? } catch { std.Malformed { .. } | std.Overflow {} => 0 }
+        llm.pid = pid_val
+        if pid_val > 0 {
+            let alive = try {
+                std.sys.Process.kill(pid_val, 0i32)?
+                true
+            } catch {
+                e => e.code == std.os.EPERM
+            }
+            llm.pid_alive = alive
+        }
+    } else {
+        llm.pid_file_exists = false
+        llm.pid = 0
+        llm.pid_alive = false
+    }
+
+    let temp_log_path = std.sys.Env.var("LLM_TEMP_LOG") ?? ""
+    if !temp_log_path.trim().is_empty() && read_text_opt(temp_log_path.trim()) is .Some(log_txt) {
+        let last = ""
+        for raw_line in log_txt.lines() {
+            let clean = strip_cr(raw_line).trim()
+            if !clean.is_empty() {
+                last = clean
+            }
+        }
+        llm.temp_guard_last_line = last
+    } else {
+        llm.temp_guard_last_line = ""
+    }
+}
+
+priv fn collect_quota(timeout_ns: u64) -> (str, Vec<QuotaPool>, Vec<QuotaAttention>) needs { std.sys.Process } {
+    let res = run_cmd_capture(
+        "quota-axi",
+        ["--no-credential-refresh", "--max-age", "60s"],
+        "",
+        timeout_ns,
+    )
+    let .Some(out) = res else { return ("unavailable", [], []) }
+    if out.timed_out {
+        return ("timeout", [], [])
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let parsed = parse_quota_toon(out.stdout)
+            ("ok", parsed.pools, parsed.attention)
+        }
+        _ => ("error", [], [])
+    }
+}
+
+priv fn collect_repos(home: str) -> Vec<RepoHealth> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<RepoHealth> = []
+    let proj_md = read_text_opt(std.path.join(std.path.join(home, "data"), "projects.md")) ?? ""
+    let projects = parse_projects_md(proj_md)
+    let projects_root = std.path.join(home, "projects")
+
+    for p in projects {
+        let repo_path = std.path.join(projects_root, p.name)
+        if !is_dir_exists(repo_path) {
+            out.push(RepoHealth {
+                name: p.name.clone(),
+                mode: p.mode.clone(),
+                path: repo_path,
+                status: "missing",
+                clean: false,
+            })
+            continue
+        }
+        let res = run_cmd_capture(
+            "git",
+            ["-C", repo_path.clone(), "status", "--porcelain", "-b"],
+            "",
+            1_500_000_000,
+        )
+        let .Some(cmd_out) = res else {
+            out.push(RepoHealth {
+                name: p.name.clone(),
+                mode: p.mode.clone(),
+                path: repo_path,
+                status: "error",
+                clean: false,
+            })
+            continue
+        }
+        match cmd_out.status {
+            .Code { code } if code == 0u8 && !cmd_out.timed_out => {
+                let branch = ""
+                let dirty: u64 = 0
+                for raw_line in cmd_out.stdout.lines() {
+                    let line = strip_cr(raw_line)
+                    if line.starts_with("## ") {
+                        let b = line[3..line.len()].trim()
+                        let dot = std.text.find_sub_in(b, 0, b.len(), "...")
+                        branch = if dot is .Some(di) { b[0..di].trim() } else { b }
+                    } else if !line.trim().is_empty() {
+                        dirty += 1
+                    }
+                }
+                let is_clean = dirty == 0
+                out.push(RepoHealth {
+                    name: p.name.clone(),
+                    mode: p.mode.clone(),
+                    path: repo_path,
+                    branch,
+                    clean: is_clean,
+                    dirty_files: dirty,
+                    status: if is_clean { "clean" } else { "dirty" },
+                })
+            }
+            _ => {
+                out.push(RepoHealth {
+                    name: p.name.clone(),
+                    mode: p.mode.clone(),
+                    path: repo_path,
+                    status: "error",
+                    clean: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn Collector.refresh(mut c: Collector, force_all: bool, quota_timeout_ns: u64) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let now_ns = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall()
+    let now_epoch = wall.ns / 1_000_000_000
+    let wall_sec = std.time.Timestamp { ns: now_epoch * 1_000_000_000 }
+    let now_iso = std.time.format_rfc3339(wall_sec)
+
+    let do_medium = force_all || !c.has_medium || (now_ns >= c.last_medium_ns && (now_ns - c.last_medium_ns) >= MEDIUM_CADENCE_NS)
+    let do_slow = !c.fast_mode && (force_all || !c.has_slow || (now_ns >= c.last_slow_ns && (now_ns - c.last_slow_ns) >= SLOW_CADENCE_NS))
+
+    // Fast tier: Fleet FS + /proc/meminfo + local LLM PID/temp-guard
+    let fleet = scan_fleet_fs(c.home, now_epoch)
+    let mem_txt = read_text_opt("/proc/meminfo") ?? ""
+    let (ram_used, ram_total, ram_pct) = parse_meminfo(mem_txt)
+
+    if do_medium {
+        c.docker = collect_docker()
+        c.gpu = collect_gpu()
+        let (h_url, h_status, h_code, h_ms) = probe_llm_health()
+        c.llm.health_url = h_url
+        c.llm.health_status = h_status
+        c.llm.health_code = h_code
+        c.llm.health_latency_ms = h_ms
+        if c.include_repos {
+            c.repos = collect_repos(c.home)
+        } else {
+            c.repos = []
+        }
+        c.last_medium_ns = now_ns
+        c.has_medium = true
+    }
+
+    collect_llm_files(mut c.llm)
+
+    if c.fast_mode {
+        c.quota_status = "skipped"
+        c.quotas = []
+        c.quota_attention = []
+    } else if do_slow {
+        let (qs, qp, qa) = collect_quota(quota_timeout_ns)
+        if qs == "ok" || !c.has_slow {
+            c.quotas = move qp
+            c.quota_attention = move qa
+        }
+        c.quota_status = qs
+        c.last_slow_ns = now_ns
+        c.has_slow = true
+    }
+
+    let snap = Snapshot {
+        home: c.home.clone(),
+        refreshed_at_epoch: now_epoch,
+        refreshed_at_iso: now_iso,
+        summary: Summary {
+            ram_used_mb: ram_used,
+            ram_total_mb: ram_total,
+            ram_pct: ram_pct,
+        },
+        secondmates: move fleet.secondmates,
+        tasks: move fleet.tasks,
+        backlog_in_flight: move fleet.backlog_in_flight,
+        backlog_queued: move fleet.backlog_queued,
+        quota_status: c.quota_status.clone(),
+        quotas: c.quotas.clone(),
+        quota_attention: c.quota_attention.clone(),
+        docker: c.docker.clone(),
+        llm: c.llm.clone(),
+        gpu: c.gpu.clone(),
+        repos_enabled: c.include_repos,
+        repos: c.repos.clone(),
+    }
+    build_summary_and_alerts(mut snap)
+    c.last_fast_ns = now_ns
+    c.has_fast = true
+    c.cached_snapshot = snap.clone()
+    snap
+}

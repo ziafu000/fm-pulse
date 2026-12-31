@@ -1,0 +1,185 @@
+namespace fm_pulse
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Summary {
+    pub working: u64 = 0,
+    pub idle_done: u64 = 0,
+    pub paused: u64 = 0,
+    pub blocked_dead_orphan: u64 = 0,
+    pub open_decisions: u64 = 0,
+    pub open_pr_watch: u64 = 0,
+    pub secondmate_count: u64 = 0,
+    pub task_count: u64 = 0,
+    pub ram_used_mb: u64 = 0,
+    pub ram_total_mb: u64 = 0,
+    pub ram_pct: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Alert {
+    pub severity: str = "warn",
+    pub kind: str = "",
+    pub source: str = "",
+    pub key: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenDecision {
+    pub key: str = "",
+    pub epoch: i64 = 0,
+    pub message: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SecondmateInfo {
+    pub id: str = "",
+    pub summary: str = "",
+    pub home: str = "",
+    pub projects: str = "",
+    pub status: str = "unlaunched",
+    pub harness: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    pub window: str = "",
+    pub unread_inbox: u64 = 0,
+    pub active_child_count: u64 = 0,
+    pub active_child_names: Vec<str> = [],
+    pub total_child_count: u64 = 0,
+    pub latest_status_state: str = "",
+    pub latest_status_line: str = "",
+    pub latest_status_epoch: i64 = 0,
+    pub latest_status_age: str = "-",
+    pub status_tail: Vec<str> = [],
+    pub open_decisions: Vec<OpenDecision> = [],
+    pub registered: bool = false,
+    pub has_meta: bool = false,
+    pub home_exists: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TaskInfo {
+    pub id: str = "",
+    pub owner_home: str = "main",
+    pub project: str = "",
+    pub kind: str = "",
+    pub mode: str = "",
+    pub yolo: str = "",
+    pub harness: str = "",
+    pub model: str = "",
+    pub window: str = "",
+    pub branch: str = "",
+    pub status: str = "unknown",
+    pub pr_url: str = "",
+    pub has_check_watcher: bool = false,
+    pub unread_inbox: u64 = 0,
+    pub latest_status_state: str = "",
+    pub latest_status_line: str = "",
+    pub latest_status_epoch: i64 = 0,
+    pub latest_status_age: str = "-",
+    pub status_tail: Vec<str> = [],
+    pub open_decisions: Vec<OpenDecision> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BacklogItem {
+    pub id: str = "",
+    pub owner_home: str = "main",
+    pub section: str = "",
+    pub repo: str = "",
+    pub kind: str = "",
+    pub summary: str = "",
+    pub pr_url: str = "",
+    pub hold: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuotaPool {
+    pub provider: str = "",
+    pub scope: str = "",
+    pub effective_percent_remaining: i64 = 0,
+    pub spend_priority: str = "",
+    pub runway: str = "",
+    pub confidence: str = "",
+    pub limited_by: str = "",
+    pub resets_at: str = "",
+    pub usable_runway_seconds: i64 = 0,
+    pub projected_exhausted_at: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuotaAttention {
+    pub provider: str = "",
+    pub scope: str = "",
+    pub kind: str = "",
+    pub detail: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DockerContainer {
+    pub name: str = "",
+    pub status: str = "",
+    pub ports: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DockerInfo {
+    pub status: str = "unavailable",
+    pub containers: Vec<DockerContainer> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmInfo {
+    pub pid_file_exists: bool = false,
+    pub pid: u64 = 0,
+    pub pid_alive: bool = false,
+    pub health_url: str = "http://127.0.0.1:8088/health",
+    pub health_status: str = "down",
+    pub health_code: u64 = 0,
+    pub health_latency_ms: u64 = 0,
+    pub temp_guard_last_line: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GpuInfo {
+    pub status: str = "unavailable",
+    pub name: str = "",
+    pub temp_c: i64 = 0,
+    pub temp_c_str: str = "",
+    pub mem_used_mb: u64 = 0,
+    pub mem_total_mb: u64 = 0,
+    pub mem_pct: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepoHealth {
+    pub name: str = "",
+    pub mode: str = "",
+    pub path: str = "",
+    pub branch: str = "",
+    pub clean: bool = true,
+    pub dirty_files: u64 = 0,
+    pub status: str = "unknown",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Snapshot {
+    pub version: str = "0.1.0",
+    pub home: str = "",
+    pub refreshed_at_epoch: i64 = 0,
+    pub refreshed_at_iso: str = "",
+    pub summary: Summary = Summary {},
+    pub alerts: Vec<Alert> = [],
+    pub secondmates: Vec<SecondmateInfo> = [],
+    pub tasks: Vec<TaskInfo> = [],
+    pub backlog_in_flight: Vec<BacklogItem> = [],
+    pub backlog_queued: Vec<BacklogItem> = [],
+    pub quota_status: str = "unavailable",
+    pub quotas: Vec<QuotaPool> = [],
+    pub quota_attention: Vec<QuotaAttention> = [],
+    pub docker: DockerInfo = DockerInfo {},
+    pub llm: LlmInfo = LlmInfo {},
+    pub gpu: GpuInfo = GpuInfo {},
+    pub repos_enabled: bool = false,
+    pub repos: Vec<RepoHealth> = [],
+}

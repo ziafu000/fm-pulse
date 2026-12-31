@@ -1,0 +1,159 @@
+namespace fm_pulse
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RunMode {
+    Cli,
+    Tui,
+    Web,
+    Help,
+    Version,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EnvDefaults {
+    pub fm_home: Option<str> = .None,
+    pub user_home: Option<str> = .None,
+    pub cwd_has_secondmates: bool = false,
+    pub user_home_ai_exists: bool = false,
+    pub no_color: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub mode: RunMode = .Cli,
+    pub home: str = "",
+    pub json: bool = false,
+    pub no_color: bool = false,
+    pub fast: bool = false,
+    pub repos: bool = false,
+    pub port: u16 = 4747u16,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ArgError {
+    pub message: str,
+}
+
+pub fn resolve_default_home(env: EnvDefaults) -> str {
+    if env.fm_home is .Some(h) && !h.trim().is_empty() {
+        return h.trim()
+    }
+    let home_ai = if env.user_home is .Some(uh) && !uh.trim().is_empty() {
+        std.path.join(std.path.join(uh.trim(), "ai"), "firstmate")
+    } else {
+        ""
+    }
+    if !home_ai.is_empty() && env.user_home_ai_exists {
+        return home_ai
+    }
+    if env.cwd_has_secondmates {
+        return "."
+    }
+    if !home_ai.is_empty() {
+        return home_ai
+    }
+    "."
+}
+
+pub fn parse_args(args: Vec<str>, env: EnvDefaults) -> CliConfig fails { ArgError } {
+    let default_home = resolve_default_home(env)
+    let cfg = CliConfig {
+        home: default_home,
+        no_color: env.no_color,
+    }
+    let mode_set = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" || a == "help" {
+            cfg.mode = .Help
+            return cfg
+        } else if a == "-v" || a == "--version" {
+            cfg.mode = .Version
+            return cfg
+        } else if a == "tui" || a == "watch" {
+            if mode_set && cfg.mode != .Tui {
+                fail ArgError { message: "conflicting mode: $a" }
+            }
+            cfg.mode = .Tui
+            mode_set = true
+        } else if a == "web" {
+            if mode_set && cfg.mode != .Web {
+                fail ArgError { message: "conflicting mode: $a" }
+            }
+            cfg.mode = .Web
+            mode_set = true
+        } else if a == "--json" {
+            cfg.json = true
+        } else if a == "--no-color" {
+            cfg.no_color = true
+        } else if a == "--fast" {
+            cfg.fast = true
+        } else if a == "--repos" {
+            cfg.repos = true
+        } else if a == "--home" {
+            if i + 1 >= args.len() {
+                fail ArgError { message: "--home requires a directory path" }
+            }
+            i += 1
+            let val = args[i].trim()
+            if val.is_empty() {
+                fail ArgError { message: "--home directory path cannot be empty" }
+            }
+            cfg.home = val
+        } else if a.starts_with("--home=") {
+            let val = a[7..a.len()].trim()
+            if val.is_empty() {
+                fail ArgError { message: "--home directory path cannot be empty" }
+            }
+            cfg.home = val
+        } else if a == "--port" {
+            if i + 1 >= args.len() {
+                fail ArgError { message: "--port requires a port number (1-65535)" }
+            }
+            i += 1
+            cfg.port = parse_port_str(args[i])?
+        } else if a.starts_with("--port=") {
+            let val = a[7..a.len()].trim()
+            cfg.port = parse_port_str(val)?
+        } else {
+            fail ArgError { message: "unknown argument: $a" }
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn parse_port_str(raw: str) -> u16 fails { ArgError } {
+    let trimmed = raw.trim()
+    let parsed = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } | std.Overflow {} => fail ArgError { message: "invalid --port value: $raw" }
+    }
+    if parsed == 0 || parsed > 65535 {
+        fail ArgError { message: "--port must be between 1 and 65535, got $raw" }
+    }
+    parsed.to_u16()
+}
+
+pub fn usage_text() -> str {
+    let s = "fm-pulse v0.1.0 - Read-only Firstmate Fleet & Local Ops Radar\n\n"
+    s.push("USAGE:\n")
+    s.push("  fm-pulse [OPTIONS]                 Print terminal snapshot (or JSON with --json)\n")
+    s.push("  fm-pulse tui | watch [OPTIONS]     Launch interactive full-screen TUI dashboard\n")
+    s.push("  fm-pulse web [--port N] [OPTIONS]  Serve localhost-only Web GUI on 127.0.0.1:<port>\n\n")
+    s.push("OPTIONS:\n")
+    s.push("  --home <DIR>   Firstmate home directory (default: $$FM_HOME > $$HOME/ai/firstmate > cwd)\n")
+    s.push("  --json         Emit clean JSON snapshot (CLI mode)\n")
+    s.push("  --no-color     Disable ANSI colors (also respects NO_COLOR)\n")
+    s.push("  --fast         Skip quota-axi query for instant CLI snapshot\n")
+    s.push("  --repos        Include git clean/dirty health for registered projects\n")
+    s.push("  --port <PORT>  Localhost HTTP port for web mode (default: 4747, binds 127.0.0.1 only)\n")
+    s.push("  -h, --help     Show this help message\n")
+    s.push("  -v, --version  Show version\n\n")
+    s.push("ENVIRONMENT:\n")
+    s.push("  FM_HOME         Default Firstmate home directory\n")
+    s.push("  LLM_BRIDGE_URL  Local LLM bridge base URL (default: http://127.0.0.1:8088)\n")
+    s.push("  LLM_BRIDGE_PID  Local LLM bridge PID file (default: $$HOME/llm/wsl-bridge.pid)\n")
+    s.push("  LLM_TEMP_LOG    Optional thermal/temp-guard log file path (omitted if unset)\n")
+    s
+}

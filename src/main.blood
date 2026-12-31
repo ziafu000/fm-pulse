@@ -1,0 +1,66 @@
+namespace fm_pulse
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let fm_home = std.sys.Env.var("FM_HOME")
+        let user_home = std.sys.Env.var("HOME")
+        let no_color_env = std.sys.Env.var("NO_COLOR").is_some()
+        let cwd_has_secondmates = try {
+            std.sys.Fs.exists("data/secondmates.md")?
+        } catch { std.sys.IoError { .. } => false }
+        let user_home_ai_exists = if user_home is .Some(uh) && !uh.trim().is_empty() {
+            let candidate = std.path.join(std.path.join(uh.trim(), "ai"), "firstmate")
+            try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        } else {
+            false
+        }
+
+        let env_defaults = EnvDefaults {
+            fm_home,
+            user_home,
+            cwd_has_secondmates,
+            user_home_ai_exists,
+            no_color: no_color_env,
+        }
+
+        let cfg = try { parse_args(args, env_defaults)? } catch {
+            ArgError { message } => {
+                std.sys.Stdio.eprintln("fm-pulse: ${message}\n")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2u8
+            }
+        }
+
+        match cfg.mode {
+            .Help => {
+                if (try { std.sys.Stdio.write_out(std.bytes.of_str(usage_text()))? }).is_ok() { 0u8 } else { 1u8 }
+            }
+            .Version => {
+                if (try { std.sys.Stdio.write_out(std.bytes.of_str("fm-pulse 0.1.0\n"))? }).is_ok() { 0u8 } else { 1u8 }
+            }
+            .Cli => {
+                let collector = Collector.new(cfg.home, CollectOptions { fast_mode: cfg.fast, include_repos: cfg.repos })
+                let snap = collector.refresh(true, 8_000_000_000)
+                let text = if cfg.json {
+                    let s = std.json.encode(snap)
+                    s.push("\n")
+                    s
+                } else {
+                    render_cli_snapshot(snap, !cfg.no_color)
+                }
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+                    0u8
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("fm-pulse: write failed: ${e.kind.message()}")
+                        1u8
+                    }
+                }
+            }
+            .Tui => run_tui(cfg)
+            .Web => run_web(cfg)
+        }
+    }
+}

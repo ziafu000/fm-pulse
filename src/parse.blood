@@ -1,0 +1,756 @@
+namespace fm_pulse
+
+@derive(std.Eq, std.Show)
+pub struct RegisteredSecondmate {
+    pub id: str = "",
+    pub summary: str = "",
+    pub home: str = "",
+    pub scope: str = "",
+    pub projects: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct RegisteredProject {
+    pub name: str = "",
+    pub mode: str = "",
+    pub summary: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct MetaRecord {
+    pub id: str = "",
+    pub kind: str = "",
+    pub harness: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    pub window: str = "",
+    pub home: str = "",
+    pub project: str = "",
+    pub projects: str = "",
+    pub mode: str = "",
+    pub yolo: str = "",
+    pub branch: str = "",
+    pub pr: str = "",
+    pub worktree: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct StatusSummary {
+    pub latest_state: str = "",
+    pub latest_line: str = "",
+    pub latest_epoch: i64 = 0,
+    pub latest_age: str = "-",
+    pub latest_pr_url: str = "",
+    pub tail: Vec<str> = [],
+    pub open_decisions: Vec<OpenDecision> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuotaParseResult {
+    pub pools: Vec<QuotaPool> = [],
+    pub attention: Vec<QuotaAttention> = [],
+}
+
+pub fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        s[0..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn path_basename(p: str) -> str {
+    let clean = strip_cr(p).trim()
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let idx = try { std.text.rsplit_once(clean, "/")? } catch { NotFound {} => return clean }
+    idx.after
+}
+
+pub fn format_relative_age(epoch: i64, now_epoch: i64) -> str {
+    if epoch <= 0 || now_epoch <= 0 {
+        return "-"
+    }
+    if epoch >= now_epoch {
+        return "0s"
+    }
+    let diff = (now_epoch - epoch).to_u64()
+    if diff < 60 {
+        return "${diff}s"
+    }
+    let mins = diff / 60
+    if mins < 60 {
+        return "${mins}m"
+    }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    if hrs < 24 {
+        if rem_m == 0 {
+            return "${hrs}h"
+        }
+        return "${hrs}h${rem_m}m"
+    }
+    let days = hrs / 24
+    let rem_h = hrs % 24
+    if rem_h == 0 {
+        return "${days}d"
+    }
+    "${days}d${rem_h}h"
+}
+
+pub fn format_runway_seconds(secs: i64) -> str {
+    if secs <= 0 {
+        return "0m"
+    }
+    let s = secs.to_u64()
+    if s < 60 {
+        return "${s}s"
+    }
+    let mins = s / 60
+    if mins < 60 {
+        return "${mins}m"
+    }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    if hrs < 48 {
+        if rem_m == 0 {
+            return "${hrs}h"
+        }
+        return "${hrs}h${rem_m}m"
+    }
+    let days = hrs / 24
+    let rem_h = hrs % 24
+    if rem_h == 0 {
+        return "${days}d"
+    }
+    "${days}d${rem_h}h"
+}
+
+pub fn parse_secondmates_md(text: str) -> Vec<RegisteredSecondmate> {
+    let out: Vec<RegisteredSecondmate> = []
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        if !line.starts_with("- ") {
+            continue
+        }
+        let body = line[2..line.len()].trim()
+        let pair = try { std.text.split_once(body, " - ")? } catch { NotFound {} => continue }
+        let id = pair.before.trim()
+        if id.is_empty() {
+            continue
+        }
+        let rest = pair.after.trim()
+        let summary = rest.clone()
+        let home = ""
+        let scope = ""
+        let projects = ""
+        let meta_pos = std.text.find_sub_in(rest, 0, rest.len(), "(home:")
+        if meta_pos is .Some(pos) {
+            summary = rest[0..pos].trim()
+            let meta_end = rest.len()
+            if rest.ends_with(")") && meta_end > pos + 1 {
+                meta_end = meta_end - 1
+            }
+            let inner = rest[pos + 1..meta_end].clone()
+            for seg in inner.split(";") {
+                let s = seg.trim()
+                if s.starts_with("home:") {
+                    home = s[5..s.len()].trim()
+                } else if s.starts_with("scope:") {
+                    scope = s[6..s.len()].trim()
+                } else if s.starts_with("projects:") {
+                    projects = s[9..s.len()].trim()
+                }
+            }
+        }
+        out.push(RegisteredSecondmate {
+            id,
+            summary,
+            home,
+            scope,
+            projects,
+        })
+    }
+    out
+}
+
+pub fn parse_projects_md(text: str) -> Vec<RegisteredProject> {
+    let out: Vec<RegisteredProject> = []
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        if !line.starts_with("- ") {
+            continue
+        }
+        let body = line[2..line.len()].trim()
+        let pair = try { std.text.split_once(body, " - ")? } catch { NotFound {} => continue }
+        let left = pair.before.trim()
+        let summary = pair.after.trim()
+        let name = left.clone()
+        let mode = ""
+        let br = std.text.find_sub_in(left, 0, left.len(), "[")
+        if br is .Some(bstart) {
+            name = left[0..bstart].trim()
+            let bend = std.text.find_sub_in(left, bstart + 1, left.len(), "]")
+            if bend is .Some(be) {
+                mode = left[bstart + 1..be].trim()
+            }
+        }
+        if !name.is_empty() {
+            out.push(RegisteredProject { name, mode, summary })
+        }
+    }
+    out
+}
+
+pub fn parse_meta(id: str, text: str) -> MetaRecord {
+    let rec = MetaRecord { id: id.clone() }
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let kv = try { std.text.split_once(line, "=")? } catch { NotFound {} => continue }
+        let k = kv.before.trim()
+        let v = kv.after.trim()
+        if k == "kind" {
+            rec.kind = v
+        } else if k == "harness" {
+            rec.harness = v
+        } else if k == "model" {
+            rec.model = v
+        } else if k == "effort" {
+            rec.effort = v
+        } else if k == "window" {
+            rec.window = v
+        } else if k == "home" {
+            rec.home = v
+        } else if k == "project" {
+            rec.project = v
+        } else if k == "projects" {
+            rec.projects = v
+        } else if k == "mode" {
+            rec.mode = v
+        } else if k == "yolo" {
+            rec.yolo = v
+        } else if k == "branch" {
+            rec.branch = v
+        } else if k == "pr" {
+            rec.pr = v
+        } else if k == "worktree" {
+            rec.worktree = v
+        }
+    }
+    rec
+}
+
+pub fn extract_pr_url(text: str) -> str {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let found = std.text.find_sub_in(text, pos, text.len(), "https://")
+        let .Some(start) = found else { break }
+        let end = start
+        while end < text.len() {
+            let b = text.byte(end)
+            if b <= 32u8 || b == 34u8 || b == 39u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 60u8 || b == 62u8 || b == 93u8 {
+                break
+            }
+            end += 1
+        }
+        let url = text[start..end]
+        if url.contains("/pull/") || url.contains("/merge_requests/") || url.contains("/pulls/") {
+            return url.clone()
+        }
+        if end <= start {
+            pos = start + 8
+        } else {
+            pos = end
+        }
+    }
+    ""
+}
+
+priv fn extract_tag(prefix: str, tag_name: str) -> str {
+    let needle = "[${tag_name}="
+    let start_opt = std.text.find_sub_in(prefix, 0, prefix.len(), needle)
+    let .Some(start) = start_opt else { return "" }
+    let val_start = start + needle.len()
+    let end_opt = std.text.find_sub_in(prefix, val_start, prefix.len(), "]")
+    let .Some(end) = end_opt else { return "" }
+    prefix[val_start..end].trim()
+}
+
+pub fn parse_status_file(text: str, now_epoch: i64) -> StatusSummary {
+    let out = StatusSummary {}
+    let non_empty: Vec<str> = []
+    let open: Vec<OpenDecision> = []
+
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        non_empty.push(line.clone())
+
+        let colon = try { std.text.split_once(line, ":")? } catch {
+            NotFound {} => {
+                // Bare state line without colon
+                let parts = std.text.split_whitespace(line)
+                if !parts.is_empty() {
+                    out.latest_state = parts[0].clone()
+                    out.latest_line = line.clone()
+                }
+                continue
+            }
+        }
+        let header = colon.before.trim()
+        let msg = colon.after.trim()
+
+        let state = ""
+        let sp = std.text.find_sub_in(header, 0, header.len(), " ")
+        if sp is .Some(sp_idx) {
+            state = header[0..sp_idx].trim()
+        } else {
+            state = header.clone()
+        }
+
+        let at_str = extract_tag(header, "at")
+        let epoch: i64 = 0
+        if !at_str.is_empty() {
+            epoch = try { std.num.parse_i64(at_str)? } catch { std.Malformed { .. } | std.Overflow {} => 0 }
+        }
+        let key = extract_tag(header, "key")
+        let clean_msg = msg.clone()
+        if key.is_empty() && msg.starts_with("[key=") {
+            let body_key = extract_tag(msg, "key")
+            if !body_key.is_empty() {
+                key = body_key
+                let close_br = std.text.find_sub_in(msg, 0, msg.len(), "]")
+                if close_br is .Some(cb) && cb + 1 < msg.len() {
+                    clean_msg = msg[cb + 1..msg.len()].trim()
+                }
+            }
+        }
+
+        let pr_found = extract_pr_url(clean_msg)
+        if !pr_found.is_empty() {
+            out.latest_pr_url = pr_found
+        }
+
+        if state == "needs-decision" {
+            // Replace if same non-empty key already open, else append
+            let replaced = false
+            if !key.is_empty() {
+                for d in mut open {
+                    if d.key == key {
+                        d.epoch = epoch
+                        d.message = clean_msg.clone()
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                open.push(OpenDecision { key: key.clone(), epoch, message: clean_msg.clone() })
+            }
+        } else if state == "resolved" {
+            let kept: Vec<OpenDecision> = []
+            for d in move open {
+                let matches = if !key.is_empty() {
+                    d.key == key
+                } else {
+                    d.key.is_empty()
+                }
+                if !matches {
+                    kept.push(move d)
+                }
+            }
+            open = move kept
+        }
+
+        out.latest_state = state
+        out.latest_line = if clean_msg.is_empty() { line.clone() } else { clean_msg }
+        if epoch > 0 {
+            out.latest_epoch = epoch
+        }
+    }
+
+    out.latest_age = format_relative_age(out.latest_epoch, now_epoch)
+    let tail_start = if non_empty.len() > 20 { non_empty.len() - 20 } else { 0 }
+    let tail: Vec<str> = []
+    for i in tail_start..non_empty.len() {
+        tail.push(non_empty[i].clone())
+    }
+    out.tail = move tail
+    out.open_decisions = move open
+    out
+}
+
+priv fn derive_secondmate_status(
+    registered: bool,
+    has_meta: bool,
+    home_exists: bool,
+    latest_state: str,
+) -> str {
+    if !registered && has_meta {
+        return "orphan"
+    }
+    if has_meta && !home_exists {
+        return "orphan"
+    }
+    if registered && !has_meta {
+        return "unlaunched"
+    }
+    if latest_state == "blocked" || latest_state == "needs-decision" {
+        return "blocked"
+    }
+    if latest_state == "failed" || latest_state == "dead" {
+        return "dead"
+    }
+    if latest_state == "paused" {
+        return "paused"
+    }
+    if latest_state == "working" {
+        return "working"
+    }
+    if latest_state == "done" || latest_state == "idle" || latest_state == "resolved" {
+        return "idle"
+    }
+    "idle"
+}
+
+pub fn derive_task_status(latest_state: str) -> str {
+    if latest_state == "blocked" || latest_state == "needs-decision" {
+        return "blocked"
+    }
+    if latest_state == "failed" || latest_state == "dead" {
+        return "dead"
+    }
+    if latest_state == "paused" {
+        return "paused"
+    }
+    if latest_state == "working" || latest_state == "resolved" {
+        return "working"
+    }
+    if latest_state == "done" || latest_state == "idle" {
+        return "done"
+    }
+    "working"
+}
+
+priv fn extract_paren_field(text: str, prefix: str) -> str {
+    let needle = "(${prefix}:"
+    let pos_opt = std.text.find_sub_in(text, 0, text.len(), needle)
+    let .Some(pos) = pos_opt else { return "" }
+    let start = pos + needle.len()
+    let end_opt = std.text.find_sub_in(text, start, text.len(), ")")
+    let .Some(end) = end_opt else { return "" }
+    text[start..end].trim()
+}
+
+pub fn parse_backlog_md(text: str, owner_home: str) -> (Vec<BacklogItem>, Vec<BacklogItem>) {
+    let in_flight: Vec<BacklogItem> = []
+    let queued: Vec<BacklogItem> = []
+    let section = ""
+
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line)
+        let trimmed = line.trim()
+        if trimmed.starts_with("## ") {
+            let heading = trimmed[3..trimmed.len()].trim()
+            if heading == "In flight" {
+                section = "in_flight"
+            } else if heading == "Queued" {
+                section = "queued"
+            } else {
+                section = ""
+            }
+            continue
+        }
+        if section.is_empty() {
+            continue
+        }
+        if !trimmed.starts_with("- [") {
+            continue
+        }
+        // Skip checked items in In flight / Queued
+        if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
+            continue
+        }
+        let body = if trimmed.starts_with("- [ ] ") {
+            trimmed[6..trimmed.len()].trim()
+        } else {
+            continue
+        }
+        let pair = try { std.text.split_once(body, " - ")? } catch {
+            NotFound {} => {
+                let id = body.clone()
+                let item = BacklogItem {
+                    id,
+                    owner_home: owner_home.clone(),
+                    section: section.clone(),
+                }
+                if section == "in_flight" {
+                    in_flight.push(move item)
+                } else {
+                    queued.push(move item)
+                }
+                continue
+            }
+        }
+        let id = pair.before.trim()
+        let rest = pair.after.trim()
+        let repo = extract_paren_field(rest, "repo")
+        let kind = extract_paren_field(rest, "kind")
+        let hold = rest.contains("(hold:") || rest.contains("(hold-kind:")
+        let pr_url = extract_pr_url(rest)
+        let summary = rest.clone()
+        // Trim trailing metadata parens from summary for compact display
+        let cut = std.text.find_sub_in(summary, 0, summary.len(), " (repo:")
+        if cut is .Some(c) {
+            summary = summary[0..c].trim()
+        } else {
+            let cut2 = std.text.find_sub_in(summary, 0, summary.len(), " (kind:")
+            if cut2 is .Some(c2) {
+                summary = summary[0..c2].trim()
+            }
+        }
+        let item = BacklogItem {
+            id,
+            owner_home: owner_home.clone(),
+            section: section.clone(),
+            repo,
+            kind,
+            summary,
+            pr_url,
+            hold,
+        }
+        if section == "in_flight" {
+            in_flight.push(move item)
+        } else {
+            queued.push(move item)
+        }
+    }
+    (in_flight, queued)
+}
+
+pub fn split_csv_row(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34u8 {
+            if in_quotes && i + 1 < line.len() && line.byte(i + 1) == 34u8 {
+                cur.push_byte(34u8)
+                i += 2
+                continue
+            }
+            in_quotes = !in_quotes
+            i += 1
+            continue
+        }
+        if b == 44u8 && !in_quotes {
+            let s = std.text.from_utf8_lossy(cur.view_of())
+            out.push(s.trim())
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    let last = std.text.from_utf8_lossy(cur.view_of())
+    out.push(last.trim())
+    out
+}
+
+priv fn parse_toon_header_cols(header: str) -> Vec<str> {
+    let ob = std.text.find_sub_in(header, 0, header.len(), "{")
+    let cb = std.text.find_sub_in(header, 0, header.len(), "}")
+    if ob is .Some(s) && cb is .Some(e) && e > s + 1 {
+        return split_csv_row(header[s + 1..e])
+    }
+    []
+}
+
+priv fn field_at(cols: Vec<str>, vals: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i < cols.len() && i < vals.len() {
+        if cols[i] == name {
+            return vals[i].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn parse_int_prefix(s: str) -> i64 {
+    let t = s.trim()
+    if t.is_empty() {
+        return 0
+    }
+    let dot = std.text.find_sub_in(t, 0, t.len(), ".")
+    let whole = if dot is .Some(d) { t[0..d].clone() } else { t }
+    try { std.num.parse_i64(whole)? } catch { std.Malformed { .. } | std.Overflow {} => 0 }
+}
+
+pub fn parse_quota_toon(text: str) -> QuotaParseResult {
+    let out = QuotaParseResult {}
+    let mode = ""
+    let cols: Vec<str> = []
+
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line)
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if trimmed.starts_with("quota[") {
+                mode = "quota"
+                cols = parse_toon_header_cols(trimmed)
+            } else if trimmed.starts_with("exhaustion[") {
+                mode = "exhaustion"
+                cols = parse_toon_header_cols(trimmed)
+            } else if trimmed.starts_with("attention[") {
+                mode = "attention"
+                cols = parse_toon_header_cols(trimmed)
+            } else {
+                mode = ""
+                cols = []
+            }
+            continue
+        }
+        if mode.is_empty() || cols.is_empty() {
+            continue
+        }
+        let vals = split_csv_row(trimmed)
+        if mode == "quota" {
+            let provider = field_at(cols, vals, "provider")
+            let scope = field_at(cols, vals, "scope")
+            if provider.is_empty() {
+                continue
+            }
+            let pct_str = field_at(cols, vals, "effectivePercentRemaining")
+            out.pools.push(QuotaPool {
+                provider,
+                scope,
+                effective_percent_remaining: parse_int_prefix(pct_str),
+                spend_priority: field_at(cols, vals, "spendPriority"),
+                runway: field_at(cols, vals, "runway"),
+                confidence: field_at(cols, vals, "confidence"),
+                limited_by: field_at(cols, vals, "limitedBy"),
+                resets_at: field_at(cols, vals, "resetsAt"),
+            })
+        } else if mode == "exhaustion" {
+            let provider = field_at(cols, vals, "provider")
+            let scope = field_at(cols, vals, "scope")
+            let runway_s = parse_int_prefix(field_at(cols, vals, "usableRunwaySeconds"))
+            let proj_at = field_at(cols, vals, "projectedExhaustedAt")
+            for p in mut out.pools {
+                if p.provider == provider && p.scope == scope {
+                    p.usable_runway_seconds = runway_s
+                    p.projected_exhausted_at = proj_at.clone()
+                }
+            }
+        } else if mode == "attention" {
+            let provider = field_at(cols, vals, "provider")
+            let scope = field_at(cols, vals, "scope")
+            let kind = field_at(cols, vals, "kind")
+            let detail = field_at(cols, vals, "detail")
+            if !provider.is_empty() && kind != "reused" {
+                out.attention.push(QuotaAttention { provider, scope, kind, detail })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_meminfo(text: str) -> (u64, u64, u64) {
+    let total_kb: u64 = 0
+    let avail_kb: u64 = 0
+    let has_avail = false
+    let free_kb: u64 = 0
+    let buffers_kb: u64 = 0
+    let cached_kb: u64 = 0
+
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2 {
+            continue
+        }
+        let val = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow {} => 0 }
+        if parts[0] == "MemTotal:" {
+            total_kb = val
+        } else if parts[0] == "MemAvailable:" {
+            avail_kb = val
+            has_avail = true
+        } else if parts[0] == "MemFree:" {
+            free_kb = val
+        } else if parts[0] == "Buffers:" {
+            buffers_kb = val
+        } else if parts[0] == "Cached:" {
+            cached_kb = val
+        }
+    }
+    if total_kb == 0 {
+        return (0, 0, 0)
+    }
+    let eff_avail = if has_avail { avail_kb } else { free_kb + buffers_kb + cached_kb }
+    let used_kb = if total_kb > eff_avail { total_kb - eff_avail } else { 0 }
+    let total_mb = total_kb / 1024
+    let used_mb = used_kb / 1024
+    let pct = if total_kb > 0 { (used_kb * 100) / total_kb } else { 0 }
+    (used_mb, total_mb, pct)
+}
+
+pub fn parse_docker_ps(text: str) -> Vec<DockerContainer> {
+    let out: Vec<DockerContainer> = []
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line)
+        if line.trim().is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        let name = if parts.len() > 0 { parts[0].trim() } else { "" }
+        let status = if parts.len() > 1 { parts[1].trim() } else { "" }
+        let ports = if parts.len() > 2 { parts[2].trim() } else { "" }
+        if !name.is_empty() {
+            out.push(DockerContainer { name, status, ports })
+        }
+    }
+    out
+}
+
+pub fn parse_nvidia_smi(text: str) -> GpuInfo {
+    for raw_line in text.lines() {
+        let line = strip_cr(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        let parts = split_csv_row(line)
+        if parts.len() < 4 {
+            continue
+        }
+        let name = parts[0].trim()
+        let temp_raw = parts[1].trim()
+        let temp_c = parse_int_prefix(temp_raw)
+        let used_i = parse_int_prefix(parts[2])
+        let total_i = parse_int_prefix(parts[3])
+        let used = if used_i > 0 { used_i.to_u64() } else { 0 }
+        let total = if total_i > 0 { total_i.to_u64() } else { 0 }
+        let pct = if total > 0 { (used * 100) / total } else { 0 }
+        return GpuInfo {
+            status: "ok",
+            name,
+            temp_c,
+            temp_c_str: temp_raw,
+            mem_used_mb: used,
+            mem_total_mb: total,
+            mem_pct: pct,
+        }
+    }
+    GpuInfo { status: "unavailable" }
+}
